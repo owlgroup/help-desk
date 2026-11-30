@@ -11,7 +11,7 @@
  *   /login               customer sign in
  *   /change-password     replace a temporary password
  *   /requests            my requests
- *   /requests/<id>?key=  one request: conversation, reply, solve, rate
+ *   /requests/<id>?key=  one request: conversation, edit while open, reply, solve, rate
  */
 import { openBlob } from '../ui/files.js';
 import './portal.css';
@@ -29,14 +29,49 @@ import { PortalApi, PortalError, savedRequests, saveRequest, keyFor, searchArtic
 import { sdk, isSignedIn, currentUser } from '../client/puter.js';
 
 export const PUBLIC_STATUS = {
-  open: { label: 'Open', hint: 'We are working on it' },
-  pending: { label: 'Awaiting your reply', hint: 'We need more information from you' },
-  solved: { label: 'Solved', hint: 'Reply if you still need help' },
-  closed: { label: 'Closed', hint: 'Replying opens a follow-up request' },
+  open: { label: 'Open', hint: 'Your request is open', className: 'open' },
+  pending: { label: 'InProgress', hint: 'Your request is being reviewed', className: 'pending' },
+  hold: { label: 'InProgress', hint: 'Your request is being reviewed', className: 'pending' },
+  solved: { label: 'Done', hint: 'This request is complete', className: 'solved' },
+  closed: { label: 'Done', hint: 'This request is complete. A reply starts a follow-up.', className: 'solved' },
 };
 
 const ME_KEY = 'help-desk:portal:me';
 const VOTE_KEY = 'help-desk:portal:votes';
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function portalFieldControl(f, initialValue = '') {
+  const id = uid(`f-${f.id}`);
+  let control;
+  let get;
+  if (f.type === 'dropdown') {
+    control = h(`select#${id}.input`, h('option', { value: '' }, 'Choose'), (f.options || []).map((o) => h('option', { value: o.value }, o.label)));
+    control.value = initialValue ?? '';
+    get = () => control.value;
+  } else if (f.type === 'checkbox') {
+    control = h(`input#${id}`, { type: 'checkbox', checked: initialValue === true });
+    get = () => (control.checked ? true : '');
+    const err = h('p.field-error', { role: 'alert' });
+    return {
+      f, get, err, control,
+      el: h('div.field', h('label.checkbox', control, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), f.desc ? h('p.field-hint', f.desc) : null, err),
+    };
+  } else if (f.type === 'textarea') {
+    control = h(`textarea#${id}.textarea`, { rows: 3 }, initialValue ?? '');
+    get = () => control.value.trim();
+  } else {
+    control = h(`input#${id}.input`, {
+      type: f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text',
+      value: initialValue ?? '',
+    });
+    get = () => control.value.trim();
+  }
+  const err = h('p.field-error', { role: 'alert' });
+  return {
+    f, get, err, control,
+    el: h('div.field', h('label.field-label', { for: id }, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), control, f.desc ? h('p.field-hint', f.desc) : null, err),
+  };
+}
 
 function readJson(key, fallback) {
   try {
@@ -205,8 +240,6 @@ export function mountPortal(root, route) {
     footer.append(h('div.hc-footer-inner',
       h('span', info?.name ? `${info.name} help center` : 'Help center'),
       h('span.spacer'),
-      h('a', { href: `${location.pathname}${location.search}#/home` }, 'Agent sign in'),
-      h('span.subtle', '·'),
       h('span', 'Powered by ', h('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'))));
     paintTheme();
   }
@@ -596,8 +629,23 @@ export function mountPortal(root, route) {
     const subject = h(`input#${ids.subject}.input`, { maxlength: LIMITS.subject, required: true, 'aria-describedby': `${ids.subject}-err` });
     const desc = h(`textarea#${ids.desc}.textarea`, { rows: 7, required: true, maxlength: 20000, 'aria-describedby': `${ids.desc}-hint ${ids.desc}-err` });
     const suggest = h('section.hc-suggest', { hidden: true, 'aria-live': 'polite', 'aria-label': 'Suggested articles' });
-    const custom = (info.fields || []).map((f) => customControl(f));
+    const custom = (info.fields || []).map((f) => portalFieldControl(f));
     const submitBtn = h('button.btn.btn-primary.btn-lg', { type: 'submit' }, 'Submit request');
+    const attachments = [];
+    let sending = false;
+    const imageError = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+    const imageList = h('ul.hc-upload-list', { 'aria-label': 'Attached images' });
+    const imageInput = h('input', {
+      type: 'file', accept: [...IMAGE_TYPES].join(','), multiple: true, hidden: true,
+      onchange: () => {
+        addImages([...imageInput.files]);
+        imageInput.value = '';
+      },
+    });
+    const attachImages = h('button.btn', {
+      type: 'button',
+      onclick: () => imageInput.click(),
+    }, icon('paperclip', { size: 15 }), 'Attach images');
     const formEl = h('form.hc-form', { noValidate: true, onsubmit: (e) => { e.preventDefault(); send(); } },
       h('div.hc-form-row',
         h('div.field', h('label.field-label', { for: ids.name }, 'Your name'), name),
@@ -606,6 +654,12 @@ export function mountPortal(root, route) {
       suggest,
       h('div.field', h('label.field-label', { for: ids.desc }, 'Description', h('span.req', { 'aria-hidden': 'true' }, '*')), desc,
         h('p.field-hint', { id: `${ids.desc}-hint` }, 'Include as much detail as you can: what you tried, what you expected, and any error messages.'), errEl('desc')),
+      h('div.field',
+        h('span.field-label', 'Images'),
+        h('div.hc-upload-actions', attachImages, imageInput),
+        imageError,
+        imageList,
+        h('p.field-hint', 'PNG, JPEG, GIF, or WebP; up to 20 MB each, maximum 10 images.')),
       custom.map((c) => c.el),
       h('div.hc-form-foot', h('p.hc-muted', 'Fields marked with * are required.'), submitBtn));
     const wrap = h('div.hc-container.hc-narrow.hc-page',
@@ -634,33 +688,60 @@ export function mountPortal(root, route) {
     subject.addEventListener('input', runSuggest);
     desc.addEventListener('input', runSuggest);
 
-    function customControl(f) {
-      const id = uid(`f-${f.id}`);
-      let control;
-      let get;
-      if (f.type === 'dropdown') {
-        control = h(`select#${id}.input`, h('option', { value: '' }, 'Choose'), (f.options || []).map((o) => h('option', { value: o.value }, o.label)));
-        get = () => control.value;
-      } else if (f.type === 'checkbox') {
-        control = h(`input#${id}`, { type: 'checkbox' });
-        get = () => (control.checked ? true : '');
-        const err = h('p.field-error', { role: 'alert' });
-        return {
-          f, get, err, control,
-          el: h('div.field', h('label.checkbox', control, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), f.desc ? h('p.field-hint', f.desc) : null, err),
-        };
-      } else if (f.type === 'textarea') {
-        control = h(`textarea#${id}.textarea`, { rows: 3 });
-        get = () => control.value.trim();
-      } else {
-        control = h(`input#${id}.input`, { type: f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text' });
-        get = () => control.value.trim();
+    function paintImages() {
+      clear(imageList);
+      for (const attachment of attachments) {
+        imageList.append(h('li.hc-upload-item',
+          icon(attachment.uploading ? 'loader-circle' : 'image', { size: 15, cls: attachment.uploading ? 'spin' : '' }),
+          h('span.hc-upload-name.ellipsis', attachment.name),
+          h('span.hc-muted', attachment.uploading ? 'Uploading…' : fileSize(attachment.size)),
+          h('button.icon-btn.sm', {
+            type: 'button',
+            'aria-label': `Remove ${attachment.name}`,
+            disabled: attachment.uploading || sending,
+            onclick: () => {
+              const index = attachments.indexOf(attachment);
+              if (index >= 0) attachments.splice(index, 1);
+              paintImages();
+            },
+          }, icon('x', { size: 13 }))));
       }
-      const err = h('p.field-error', { role: 'alert' });
-      return {
-        f, get, err, control,
-        el: h('div.field', h('label.field-label', { for: id }, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), control, f.desc ? h('p.field-hint', f.desc) : null, err),
-      };
+      attachImages.disabled = sending || attachments.length >= LIMITS.attachmentsPerComment;
+      imageInput.disabled = sending;
+      submitBtn.disabled = sending || attachments.some((a) => a.uploading);
+    }
+
+    async function uploadImage(attachment, file) {
+      try {
+        Object.assign(attachment, await api.upload(file), { uploading: false });
+      } catch (e) {
+        const index = attachments.indexOf(attachment);
+        if (index >= 0) attachments.splice(index, 1);
+        imageError.textContent = e.message || 'Could not upload this image.';
+      }
+      paintImages();
+    }
+
+    function addImages(files) {
+      imageError.textContent = '';
+      for (const file of files) {
+        if (attachments.length >= LIMITS.attachmentsPerComment) {
+          imageError.textContent = `Attach up to ${LIMITS.attachmentsPerComment} images.`;
+          break;
+        }
+        if (!IMAGE_TYPES.has(file.type)) {
+          imageError.textContent = 'Use a PNG, JPEG, GIF, or WebP image.';
+          continue;
+        }
+        if (!file.size || file.size > LIMITS.attachment) {
+          imageError.textContent = 'Images must be 20 MB or smaller.';
+          continue;
+        }
+        const attachment = { name: file.name, size: file.size, type: file.type, uploading: true };
+        attachments.push(attachment);
+        paintImages();
+        uploadImage(attachment, file);
+      }
     }
 
     function setErr(key, input, msg) {
@@ -691,10 +772,24 @@ export function mountPortal(root, route) {
         firstBad.focus();
         return;
       }
+      if (attachments.some((a) => a.uploading)) {
+        imageError.textContent = 'Wait for image uploads to finish.';
+        return;
+      }
+      imageError.textContent = '';
+      sending = true;
+      paintImages();
       submitBtn.disabled = true;
       submitBtn.textContent = 'Sending';
       try {
-        const res = await api.submit({ name: name.value.trim(), email: em, subject: subject.value.trim(), description: desc.value, fields });
+        const res = await api.submit({
+          name: name.value.trim(),
+          email: em,
+          subject: subject.value.trim(),
+          description: desc.value,
+          fields,
+          attachments: attachments.map(({ id, uploadToken }) => ({ id, uploadToken })),
+        });
         if (!customer) writeJson(ME_KEY, { name: name.value.trim(), email: em });
         if (res.id && res.key) saveRequest(server, desk, { id: res.id, key: res.key, subject: subject.value.trim() });
         clear(wrap);
@@ -709,8 +804,10 @@ export function mountPortal(root, route) {
       } catch (e) {
         if (e.status === 400 && /email/i.test(e.message)) setErr('email', email, e.message);
         toastError(e);
-        submitBtn.disabled = false;
         submitBtn.textContent = 'Submit request';
+      } finally {
+        sending = false;
+        paintImages();
       }
     }
   }
@@ -791,7 +888,8 @@ export function mountPortal(root, route) {
   }
 
   function statusPill(s) {
-    return h(`span.hc-pill.st-${s}`, statusLabel(s));
+    const status = PUBLIC_STATUS[s] || PUBLIC_STATUS.open;
+    return h(`span.hc-pill.st-${status.className}`, status.label);
   }
 
   async function pageRequest(id, keyParam) {
@@ -809,23 +907,43 @@ export function mountPortal(root, route) {
     const wrap = h('div.hc-container.hc-narrow.hc-page');
     out.append(wrap);
     let poll = null;
+    let sendingReply = false;
     // What the customer is typing survives a redraw (a new reply arriving,
     // marking it solved, changing the rating).
-    const typed = { reply: '', rating: '' };
+    const typed = { reply: '', rating: '', replyAttachments: [], edit: null };
+    let editing = false;
 
     function paint() {
       const t = data.ticket;
       setTitle(out, t.subject);
       clear(wrap);
       const status = PUBLIC_STATUS[t.status] || PUBLIC_STATUS.open;
+      const canEdit = ['new', 'open'].includes(t.status);
+      const editButton = canEdit && !editing ? h('button.btn', {
+        type: 'button',
+        onclick: () => {
+          typed.edit = {
+            subject: t.subject,
+            description: t.portalDescription || originalDescription(),
+            fields: { ...(t.fields || {}) },
+          };
+          editing = true;
+          paint();
+          wrap.querySelector('.hc-edit-form input')?.focus();
+        },
+      }, icon('pencil', { size: 14 }), 'Edit request') : null;
       wrap.append(
         crumbs([{ label: 'Help center', href: link() }, { label: 'My requests', href: link('/requests') }, { label: `#${t.id}` }]),
         h('header.hc-req-head',
           h('div.grow', h('h1', t.subject), h('p.hc-req-info', `Request #${t.id}`, h('span', '·'), h('span', { title: fullDate(t.createdAt) }, `Opened ${shortDate(t.createdAt)}`), h('span', '·'), h('span', `Updated ${relTime(t.updatedAt)}`))),
-          h('div.hc-req-status', statusPill(t.status), h('span.hc-muted', status.hint))),
+          h('div.hc-req-status', statusPill(t.status), h('span.hc-muted', status.hint), editButton)),
       );
       if (t.followUp) {
         wrap.append(h('p.hc-banner', icon('info', { size: 15 }), 'This request was closed and continued in ', h('a', { href: link(`/requests/${t.followUp}${keyFor(server, desk, t.followUp) ? `?key=${keyFor(server, desk, t.followUp)}` : ''}`) }, `request #${t.followUp}`), '.'));
+      }
+      if (editing) wrap.append(editRequestBox(t));
+      else if (['pending', 'hold'].includes(t.status)) {
+        wrap.append(h('p.hc-banner', icon('info', { size: 15 }), 'This request is InProgress. Reply and ask the help desk team if you need to change its details.'));
       }
       const thread = h('ol.hc-thread', { 'aria-label': 'Conversation' });
       const requesterName = data.requester?.name || 'You';
@@ -844,6 +962,106 @@ export function mountPortal(root, route) {
       wrap.append(thread);
       if (t.csatEnabled && (t.status === 'solved' || t.status === 'closed')) wrap.append(ratingBox(t));
       wrap.append(replyBox(t));
+    }
+
+    function originalDescription() {
+      const first = data.events.find((event) => event.by?.type === 'customer');
+      const body = document.createElement('div');
+      body.innerHTML = sanitizeHtml(first?.html || '');
+      return body.textContent.trim();
+    }
+
+    function editRequestBox(t) {
+      const edit = typed.edit;
+      const subjectId = uid('edit-subject');
+      const descriptionId = uid('edit-description');
+      const subject = h(`input#${subjectId}.input`, { maxlength: LIMITS.subject, value: edit.subject, required: true });
+      const description = h(`textarea#${descriptionId}.textarea`, { rows: 5, maxlength: 20000, required: true }, edit.description);
+      const error = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+      const fields = (info.fields || []).map((field) => portalFieldControl(field, edit.fields[field.id] ?? ''));
+      const save = h('button.btn.btn-primary', { type: 'submit' }, 'Save changes');
+      const cancel = h('button.btn', {
+        type: 'button',
+        onclick: () => {
+          editing = false;
+          typed.edit = null;
+          paint();
+          wrap.querySelector('.hc-req-status .btn')?.focus();
+        },
+      }, 'Cancel');
+      const form = h('form.hc-card.hc-edit-form', {
+        onsubmit: (event) => {
+          event.preventDefault();
+          submitEdit();
+        },
+      },
+      h('h2', 'Edit request'),
+      h('div.field', h('label.field-label', { for: subjectId }, 'Subject'), subject),
+      h('div.field', h('label.field-label', { for: descriptionId }, 'Description'), description),
+      fields.map((field) => field.el),
+      error,
+      h('div.row', cancel, save));
+      async function submitEdit() {
+        error.textContent = '';
+        const nextSubject = subject.value.trim();
+        const nextDescription = description.value.trim();
+        if (!nextSubject) {
+          error.textContent = 'Add a subject.';
+          subject.focus();
+          return;
+        }
+        if (!nextDescription) {
+          error.textContent = 'Describe your request.';
+          description.focus();
+          return;
+        }
+        const values = {};
+        let invalid = null;
+        for (const field of fields) {
+          const value = field.get();
+          const empty = value === '' || value === undefined;
+          field.err.textContent = field.f.required && empty ? `${field.f.title} is required` : '';
+          if (field.f.required && empty) {
+            field.control.setAttribute('aria-invalid', 'true');
+            invalid ||= field.control;
+          } else {
+            field.control.removeAttribute('aria-invalid');
+          }
+          values[field.f.id] = value;
+        }
+        if (invalid) {
+          invalid.focus();
+          return;
+        }
+        save.disabled = true;
+        try {
+          const result = await api.editRequest(id, key, {
+            subject: nextSubject,
+            description: nextDescription,
+            fields: values,
+          });
+          data.ticket = result.ticket;
+          data.events.push(...(result.events || []));
+          editing = false;
+          typed.edit = null;
+          paint();
+          toast('Request updated.', { kind: 'success' });
+        } catch (e) {
+          toastError(e);
+          save.disabled = false;
+          if (e.status === 409) {
+            try {
+              data = await api.request(id, key);
+              editing = false;
+              typed.edit = null;
+              paint();
+            } catch (refreshError) {
+              toastError(refreshError);
+            }
+          }
+        }
+      }
+      return form;
     }
 
     async function openFile(att) {
@@ -911,35 +1129,106 @@ export function mountPortal(root, route) {
       const box = h('section.hc-card.hc-reply', { 'aria-labelledby': 'hc-reply-title' });
       const textId = uid('reply');
       const text = h(`textarea#${textId}.textarea`, { rows: 4, maxlength: 20000, placeholder: t.status === 'closed' ? 'Write a follow-up' : 'Write a reply' });
-      const sendBtn = h('button.btn.btn-primary', { type: 'button', disabled: true }, t.status === 'closed' ? 'Send follow-up' : 'Send reply');
+      const imageInput = h('input.sr-only', { type: 'file', accept: [...IMAGE_TYPES].join(','), multiple: true, 'aria-label': 'Attach images' });
+      const attachBtn = h('button.btn', { type: 'button', onclick: () => imageInput.click() }, icon('image', { size: 15 }), 'Attach images');
+      const imageList = h('ul.hc-upload-list', { 'aria-label': 'Attached images' });
+      const imageError = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+      let sending = false;
+      const sendBtn = h('button.btn.btn-primary', { type: 'button' }, t.status === 'closed' ? 'Send follow-up' : 'Send reply');
       text.value = typed.reply;
-      sendBtn.disabled = !text.value.trim();
+      function paintImages() {
+        clear(imageList);
+        for (const attachment of typed.replyAttachments) {
+          imageList.append(h('li.hc-upload-item',
+            icon(attachment.uploading ? 'loader-circle' : 'image', { size: 15, cls: attachment.uploading ? 'spin' : '' }),
+            h('span.hc-upload-name.ellipsis', attachment.name),
+            h('span.hc-muted', attachment.uploading ? 'Uploading…' : fileSize(attachment.size)),
+            h('button.icon-btn.sm', {
+              type: 'button',
+              'aria-label': `Remove ${attachment.name}`,
+              disabled: attachment.uploading || sending,
+              onclick: () => {
+                const index = typed.replyAttachments.indexOf(attachment);
+                if (index >= 0) typed.replyAttachments.splice(index, 1);
+                paintImages();
+              },
+            }, icon('x', { size: 13 }))));
+        }
+        attachBtn.disabled = sending || typed.replyAttachments.length >= LIMITS.attachmentsPerComment;
+        imageInput.disabled = sending;
+        sendBtn.disabled = sending || (!text.value.trim() && !typed.replyAttachments.length)
+          || typed.replyAttachments.some((attachment) => attachment.uploading);
+      }
+      async function uploadImage(attachment, file) {
+        try {
+          Object.assign(attachment, await api.upload(file), { uploading: false });
+        } catch (e) {
+          const index = typed.replyAttachments.indexOf(attachment);
+          if (index >= 0) typed.replyAttachments.splice(index, 1);
+          imageError.textContent = e.message || 'Could not upload this image.';
+        }
+        paintImages();
+      }
+      function addImages(files) {
+        imageError.textContent = '';
+        for (const file of files) {
+          if (typed.replyAttachments.length >= LIMITS.attachmentsPerComment) {
+            imageError.textContent = `Attach up to ${LIMITS.attachmentsPerComment} images.`;
+            break;
+          }
+          if (!IMAGE_TYPES.has(file.type)) {
+            imageError.textContent = 'Use a PNG, JPEG, GIF, or WebP image.';
+            continue;
+          }
+          if (!file.size || file.size > LIMITS.attachment) {
+            imageError.textContent = 'Images must be 20 MB or smaller.';
+            continue;
+          }
+          const attachment = { name: file.name, size: file.size, type: file.type, uploading: true };
+          typed.replyAttachments.push(attachment);
+          paintImages();
+          uploadImage(attachment, file);
+        }
+      }
+      imageInput.addEventListener('change', () => {
+        addImages(imageInput.files || []);
+        imageInput.value = '';
+      });
       text.addEventListener('input', () => {
         typed.reply = text.value;
-        sendBtn.disabled = !text.value.trim();
+        paintImages();
       });
       text.addEventListener('keydown', (e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && text.value.trim()) {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sendBtn.disabled) {
           e.preventDefault();
           sendBtn.click();
         }
       });
       sendBtn.addEventListener('click', async () => {
         const body = text.value.trim();
-        if (!body) return;
-        sendBtn.disabled = true;
+        if (!body && !typed.replyAttachments.length) return;
+        if (typed.replyAttachments.some((attachment) => attachment.uploading)) return;
+        sendingReply = true;
+        sending = true;
+        paintImages();
         let res;
         try {
-          res = await api.reply(id, key, body);
+          res = await api.reply(id, key, body, typed.replyAttachments.map(({ id: attachmentId, uploadToken }) => ({ id: attachmentId, uploadToken })));
         } catch (e) {
           toastError(e);
-          sendBtn.disabled = false;
+          sendingReply = false;
+          sending = false;
+          paintImages();
           return;
         }
         // Sent: clear the box at once, so a failed refresh below cannot
         // invite sending the same reply again.
         text.value = '';
         typed.reply = '';
+        typed.replyAttachments = [];
+        sendingReply = false;
+        sending = false;
+        paintImages();
         if (res.followUp) {
           saveRequest(server, desk, { id: res.followUp.id, key: res.followUp.key, subject: t.subject });
           toast(`Your follow-up was sent as request #${res.followUp.id}.`, { kind: 'success' });
@@ -976,8 +1265,12 @@ export function mountPortal(root, route) {
       }, icon('circle-check', { size: 15 }), 'Mark as solved') : null;
       const note = t.status === 'closed'
         ? h('p.hc-note', icon('info', { size: 14 }), 'This request is closed. Your message will open a new follow-up request.')
-        : t.status === 'solved' ? h('p.hc-note', icon('info', { size: 14 }), 'This request is solved. Replying will reopen it.') : null;
-      box.append(h('h2#hc-reply-title', t.status === 'closed' ? 'Need more help?' : 'Add a reply'), note || '', h('label.sr-only', { for: textId }, 'Your reply'), text,
+        : t.status === 'solved' ? h('p.hc-note', icon('info', { size: 14 }), 'This request is Done. Replying will not reopen it; ask the help desk team if you need more changes.') : null;
+      paintImages();
+      box.append(h('h2#hc-reply-title', t.status === 'closed' ? 'Need more help?' : 'Add a reply'), note || '',
+        h('label.sr-only', { for: textId }, 'Your reply'), text,
+        h('div.hc-upload-actions', attachBtn, imageInput),
+        imageError, imageList,
         h('div.hc-reply-foot', solveBtn, h('span.spacer'), h('span.hc-muted.hc-kbd-hint', 'Ctrl+Enter to send'), sendBtn));
       return box;
     }
@@ -985,6 +1278,7 @@ export function mountPortal(root, route) {
     paint();
     poll = setInterval(async () => {
       if (document.visibilityState !== 'visible') return;
+      if (editing || sendingReply) return;
       const active = document.activeElement;
       if (active && active.tagName === 'TEXTAREA' && active.value) return;
       try {

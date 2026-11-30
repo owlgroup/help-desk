@@ -312,6 +312,9 @@ export async function createTicket(env, desk, ctx, input, actor) {
     problem: base.problem || null,
     key: secret(24),
     updatedBy: actor.id || null,
+    portalDescription: actor.type === 'customer' && via === 'portal'
+      ? cleanText(input.portalDescription, 20000).trim()
+      : '',
     // Help center requests: which Puter account sent it (for "My requests"),
     // and whether it was filed under an existing customer by an unverified sender.
     submitterPuter: actor.type === 'customer' && /^[\w-]{6,64}$/.test(String(input.submitterPuter || '')) ? input.submitterPuter : null,
@@ -393,16 +396,25 @@ export async function updateTicket(env, desk, ctx, id, input, actor) {
   const { meta, members, cfg } = ctx;
   const before = await store.get(K.ticket(id));
   if (!before) fail(404, 'not_found', 'That ticket no longer exists');
+  if (actor.type === 'customer' && input.portalEdit && !['new', 'open'].includes(before.status)) {
+    fail(409, 'edit_locked', 'Only Open requests can be edited. Reply and ask the help desk team to reopen it.');
+  }
   // A satisfaction rating is the one thing a closed ticket still takes.
   if (before.status === 'closed' && !input.csat) fail(409, 'closed', 'Closed tickets cannot be changed. Create a follow-up instead.');
   if (before.deleted && !input.allowDeleted) fail(409, 'deleted', 'This ticket is in the trash. Restore it to make changes.');
   const now = store.now();
   const patch = actor.type === 'agent' ? cleanPatch(input.patch, { members, cfg, ticket: before }) : {};
   if (input.system) Object.assign(patch, input.system);
+  if (actor.type === 'customer' && input.preserveStatus && ['pending', 'hold', 'solved'].includes(before.status)) {
+    patch.status = before.status;
+  }
   const via = actor.type === 'customer' ? (input.via || 'portal') : 'web';
   const comment = commentFrom(input.comment, { by: actor, via, now });
   if (comment && actor.type === 'customer') comment.public = true;
   let after = { ...before, ...patch };
+  if (actor.type === 'customer' && input.portalDescription !== undefined) {
+    after.portalDescription = cleanText(input.portalDescription, 20000).trim();
+  }
   if (input.csat) after.csat = input.csat;
   if (patch.requester && patch.requester !== before.requester) {
     const user = await store.get(K.user(patch.requester));
@@ -410,7 +422,7 @@ export async function updateTicket(env, desk, ctx, id, input, actor) {
     after.org = user.org || null;
   }
   // Customer replies reopen a ticket that was waiting on them or solved.
-  if (actor.type === 'customer' && comment && ['pending', 'solved', 'hold'].includes(before.status) && !('status' in patch)) {
+  if (actor.type === 'customer' && !input.portalEdit && !input.preserveStatus && comment && ['pending', 'solved', 'hold'].includes(before.status) && !('status' in patch)) {
     after.status = 'open';
   }
   if (actor.type === 'agent' && after.status === 'new' && (comment || after.assignee) && !('status' in (input.patch || {}))) after.status = 'open';
@@ -445,6 +457,7 @@ export async function updateTicket(env, desk, ctx, id, input, actor) {
   if (after.status === 'solved' && before.status !== 'solved') stamps.solvedAt = now;
   if (after.status !== 'solved' && before.status === 'solved') stamps.solvedAt = null;
   const paths = { ...stamps };
+  if (actor.type === 'customer' && input.portalDescription !== undefined) paths.portalDescription = after.portalDescription;
   if (input.csat) paths.csat = input.csat;
   const removed = [];
   for (const c of changes) {

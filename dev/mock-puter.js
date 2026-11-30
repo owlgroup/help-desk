@@ -147,10 +147,16 @@ window.puter = {
     isSignedIn: () => signedIn,
     async signIn() {
       signedIn = true;
+      const url = new URL(location.href);
+      url.searchParams.delete('signedout');
+      history.replaceState(null, '', url);
       return me;
     },
     async signOut() {
       signedIn = false;
+      const url = new URL(location.href);
+      url.searchParams.set('signedout', '');
+      history.replaceState(null, '', url);
     },
     async getUser() {
       if (!signedIn) throw new Error('not signed in');

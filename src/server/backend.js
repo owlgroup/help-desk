@@ -23,6 +23,7 @@ import { cleanMessage, ticketNumberFrom, cleanSubject } from './email.js';
 const SWEEP_EVERY = 60 * 60 * 1000;
 /** Attachment types served as themselves; every other file is plain bytes. */
 export const SAFE_FILE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain', 'text/csv', 'application/zip']);
+const PORTAL_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 /** Most notification emails one desk may send per day, so the help center cannot be used to spam. */
 const DAILY_EMAIL_CAP = 500;
 const SYNC_WINDOW = 400;
@@ -583,6 +584,50 @@ export function createBackend(options) {
     return cleanLine(name, 120).replace(/[\\/:*?"<>|]+/g, '_') || 'file';
   }
 
+  async function sniffImageType(blob) {
+    const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    if (bytes.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((b, i) => bytes[i] === b)) return 'image/png';
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    const text = String.fromCharCode(...bytes);
+    if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) return 'image/gif';
+    if (text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP') return 'image/webp';
+    return null;
+  }
+
+  routes.post('/p/:desk/files', async (req) => {
+    const p = await portalContext(req);
+    const customer = await customerIdentity(req, p);
+    if (p.meta.portal?.signInRequired && !customer) {
+      fail(401, 'customer_sign_in_required', 'Sign in with your customer account to attach an image');
+    }
+    if (!env.fs) fail(501, 'no_files', 'File storage is not available');
+    await rateLimit(p.K, 'portal-upload', ipOf(req), 30, 3600);
+    const blob = req.raw;
+    if (!blob || typeof blob.size !== 'number') throw new ValidationError('Choose an image to upload', 'file');
+    if (blob.size > LIMITS.attachment) throw new ValidationError('Images can be up to 20 MB', 'file');
+    const claimed = cleanLine(req.headers?.['content-type'] || blob.type, 100).split(';')[0].trim().toLowerCase();
+    if (!PORTAL_IMAGE_TYPES.has(claimed) || await sniffImageType(blob) !== claimed) {
+      throw new ValidationError('Use a PNG, JPEG, GIF, or WebP image', 'file');
+    }
+    let name = 'image';
+    try {
+      name = safeName(decodeURIComponent(req.headers?.['x-file-name'] || 'image'));
+    } catch {
+      /* keep default */
+    }
+    const id = randomId(16);
+    const uploadToken = secret(24);
+    const path = `help-desk/${p.desk}/files/${id}/${name}`;
+    const item = await env.fs.write(path, blob, { createMissingParents: true, overwrite: true });
+    const meta = {
+      id, name, size: blob.size, type: claimed, path: item?.path || path,
+      by: customer?.user.id || null, at: store.now(),
+      portalUpload: { tokenHash: await sha256(uploadToken), expiresAt: store.now() + 30 * 60 * 1000 },
+    };
+    await store.set(p.K.file(id), meta);
+    return { id, name, size: blob.size, type: claimed, uploadToken };
+  });
+
   routes.post('/api/d/:desk/files', async (req) => {
     const c = await agentContext(req);
     if (!env.fs) fail(501, 'no_files', 'File storage is not available');
@@ -1002,12 +1047,17 @@ export function createBackend(options) {
 
   /* ------------------------------------------------------- help center */
 
-  function publicTicket(t, meta) {
+  function publicTicket(t, p) {
+    const fields = {};
+    for (const field of p.cfg.fields) {
+      if (field.active && field.portal && t.fields?.[field.id] !== undefined) fields[field.id] = t.fields[field.id];
+    }
     return {
-      id: t.id, subject: t.subject, status: t.status === 'new' ? 'open' : t.status === 'hold' ? 'open' : t.status,
+      id: t.id, subject: t.subject, status: t.status === 'new' ? 'open' : t.status,
       // The rating's comment too, so changing a rating starts from it.
       createdAt: t.createdAt, updatedAt: t.updatedAt, solvedAt: t.solvedAt, csat: t.csat ? { score: t.csat.score, comment: t.csat.comment || '' } : null,
-      csatEnabled: !!meta.csat?.enabled, followUp: t.followUp || null,
+      csatEnabled: !!p.meta.csat?.enabled, followUp: t.followUp || null,
+      portalDescription: t.portalDescription || '', fields,
     };
   }
 
@@ -1156,6 +1206,33 @@ export function createBackend(options) {
     return { up: next.up || 0, down: next.down || 0 };
   });
 
+  async function portalAttachments(p, input) {
+    if (input === undefined) return [];
+    if (!Array.isArray(input) || input.length > LIMITS.attachmentsPerComment) {
+      throw new ValidationError(`Attach up to ${LIMITS.attachmentsPerComment} images`, 'attachments');
+    }
+    if (input.some((a) => !isId(a?.id, 8, 40))) {
+      throw new ValidationError('An image upload expired or is unavailable. Attach it again.', 'attachments');
+    }
+    const metas = await store.getMany(input.map((a) => p.K.file(a.id)));
+    const attachments = [];
+    for (let i = 0; i < input.length; i++) {
+      const meta = metas[i];
+      const upload = meta?.portalUpload;
+      const token = input[i].uploadToken;
+      if (
+        !upload || upload.expiresAt <= store.now()
+        || typeof token !== 'string' || !/^[a-z0-9]{24}$/.test(token)
+        || !sameSecret(upload.tokenHash, await sha256(token))
+        || !PORTAL_IMAGE_TYPES.has(meta.type)
+      ) {
+        throw new ValidationError('An image upload expired or is unavailable. Attach it again.', 'attachments');
+      }
+      attachments.push({ id: meta.id, name: meta.name, size: meta.size, type: meta.type });
+    }
+    return attachments;
+  }
+
   routes.post('/p/:desk/requests', async (req) => {
     const p = await portalContext(req);
     const body = req.body || {};
@@ -1176,6 +1253,7 @@ export function createBackend(options) {
     if (body.fields !== undefined && (!body.fields || typeof body.fields !== 'object')) throw new ValidationError('The request fields are not valid', 'fields');
     const missing = portalFields.find((f) => f.required && cleanFieldValue(f, body.fields?.[f.id]) === undefined);
     if (missing) throw new ValidationError(`${missing.title} is required`, `field:${missing.id}`);
+    const imageAttachments = await portalAttachments(p, body.attachments);
     let requester = customer?.user || await findUserByEmail(store, p.K, email);
     // Anyone can type any address, so a request filed under a customer who
     // already exists is marked for agents as coming from an unverified sender.
@@ -1189,7 +1267,8 @@ export function createBackend(options) {
     const res = await createTicket(env, p.desk, p, {
       subject: body.subject,
       requester: requester.id,
-      comment: { html: textToHtml(description), public: true },
+      comment: { html: textToHtml(description), public: true, attachments: imageAttachments },
+      portalDescription: description,
       via: 'portal',
       fields,
       unverified,
@@ -1208,9 +1287,60 @@ export function createBackend(options) {
     const [events, requester] = await Promise.all([ticketEvents(store, p.K, id), store.get(p.K.user(ticket.requester))]);
     const hideCustomer = !!ticket.unverified;
     return {
-      ticket: publicTicket(ticket, p.meta),
+      ticket: publicTicket(ticket, p),
       requester: requester ? { name: hideCustomer ? '' : requester.name, email: requester.email } : null,
       events: events.filter((e) => e.kind === 'comment' && e.public).map((e) => publicEvent(e, p.members, { hideCustomer })),
+    };
+  });
+
+  routes.post('/p/:desk/requests/:id/edit', async (req) => {
+    const p = await portalContext(req);
+    const id = num(req.params.id);
+    const { ticket, customer } = await requestAccess(req, p, id);
+    if (!['new', 'open'].includes(ticket.status)) {
+      fail(409, 'edit_locked', 'Only Open requests can be edited. Reply and ask the help desk team to reopen it.');
+    }
+    await rateLimit(p.K, 'request-edit', `${ipOf(req)}:${id}`, 10, 3600);
+    const body = req.body || {};
+    const subject = cleanLine(body.subject, LIMITS.subject);
+    if (!subject) throw new ValidationError('Add a subject', 'subject');
+    const description = cleanText(body.description, 20000).trim();
+    if (!description) throw new ValidationError('Describe your request', 'description');
+    if (body.fields !== undefined && (!body.fields || typeof body.fields !== 'object' || Array.isArray(body.fields))) {
+      throw new ValidationError('The request fields are not valid', 'fields');
+    }
+    const values = body.fields || {};
+    const portalFields = p.cfg.fields.filter((field) => field.active && field.portal);
+    const allowed = new Set(portalFields.map((field) => field.id));
+    if (Object.keys(values).some((field) => !allowed.has(field))) {
+      throw new ValidationError('Only help center fields can be changed', 'fields');
+    }
+    const fields = { ...(ticket.fields || {}) };
+    for (const field of portalFields) {
+      if (!(field.id in values)) {
+        if (field.required && cleanFieldValue(field, fields[field.id]) === undefined) {
+          throw new ValidationError(`${field.title} is required`, `field:${field.id}`);
+        }
+        continue;
+      }
+      const value = cleanFieldValue(field, values[field.id]);
+      if (field.required && value === undefined) throw new ValidationError(`${field.title} is required`, `field:${field.id}`);
+      if (value === undefined) delete fields[field.id];
+      else fields[field.id] = value;
+    }
+    const requester = customer?.user || await store.get(p.K.user(ticket.requester));
+    if (requester?.suspended) fail(403, 'customer_suspended', 'This customer account cannot edit requests');
+    const actor = { type: 'customer', id: null, userId: requester?.id || ticket.requester, name: requester?.name || 'Customer' };
+    const result = await updateTicket(env, p.desk, p, id, {
+      system: { subject, fields },
+      comment: { html: textToHtml(description), public: true },
+      portalDescription: description,
+      portalEdit: true,
+    }, actor);
+    const hideCustomer = !!ticket.unverified;
+    return {
+      ticket: publicTicket(result.ticket, p),
+      events: result.events.filter((event) => event.kind === 'comment').map((event) => publicEvent(event, p.members, { hideCustomer })),
     };
   });
 
@@ -1220,20 +1350,22 @@ export function createBackend(options) {
     const { ticket, customer } = await requestAccess(req, p, id);
     await rateLimit(p.K, 'reply', ipOf(req), 60, 3600);
     const text = cleanText(req.body?.body, 20000).trim();
-    if (!text) throw new ValidationError('Write a reply first', 'body');
+    const attachments = await portalAttachments(p, req.body?.attachments);
+    if (!text && !attachments.length) throw new ValidationError('Write a reply or attach an image first', 'body');
     const requester = await store.get(p.K.user(ticket.requester));
     // A suspended requester using a legacy link cannot reopen a ticket or
     // start a follow-up; active organization members still can.
     const actorUser = customer?.user || requester;
-    if (actorUser?.suspended) return { ticket: publicTicket(ticket, p.meta) };
+    if (actorUser?.suspended) return { ticket: publicTicket(ticket, p) };
     const actor = { type: 'customer', id: null, userId: actorUser?.id || ticket.requester, name: actorUser?.name || 'Customer' };
     if (ticket.status === 'closed') {
       // A closed request takes no more replies; the reply opens a follow-up.
       const res = await createTicket(env, p.desk, p, {
         subject: ticket.subject.startsWith('Re: ') ? ticket.subject : `Re: ${ticket.subject}`,
         requester: ticket.requester,
-        comment: { html: textToHtml(`${text}\n\n(Follow-up to request #${ticket.id})`), public: true },
+        comment: { html: textToHtml(`${text}${text ? '\n\n' : ''}(Follow-up to request #${ticket.id})`), public: true, attachments },
         via: 'portal',
+        portalDescription: text,
         tags: ['follow_up'],
         submitterPuter: ticket.submitterPuter,
         unverified: ticket.unverified,
@@ -1242,20 +1374,23 @@ export function createBackend(options) {
       await store.commit(p.K, [], { k: 't', id, v: original, by: null });
       return { followUp: { id: res.ticket.id, key: res.ticket.key } };
     }
-    const res = await updateTicket(env, p.desk, p, id, { comment: { html: textToHtml(text), public: true } }, actor);
-    return { ticket: publicTicket(res.ticket, p.meta) };
+    const res = await updateTicket(env, p.desk, p, id, {
+      comment: { html: textToHtml(text), public: true, attachments },
+      preserveStatus: true,
+    }, actor);
+    return { ticket: publicTicket(res.ticket, p) };
   });
 
   routes.post('/p/:desk/requests/:id/solve', async (req) => {
     const p = await portalContext(req);
     const id = num(req.params.id);
     const { ticket, customer } = await requestAccess(req, p, id);
-    if (ticket.status === 'solved' || ticket.status === 'closed') return { ticket: publicTicket(ticket, p.meta) };
+    if (ticket.status === 'solved' || ticket.status === 'closed') return { ticket: publicTicket(ticket, p) };
     const requester = await store.get(p.K.user(ticket.requester));
     const actorUser = customer?.user || requester;
     const actor = { type: 'customer', id: null, userId: actorUser?.id || ticket.requester, name: actorUser?.name || 'Customer' };
     const res = await updateTicket(env, p.desk, p, id, { system: { status: 'solved' } }, actor);
-    return { ticket: publicTicket(res.ticket, p.meta) };
+    return { ticket: publicTicket(res.ticket, p) };
   });
 
   routes.post('/p/:desk/requests/:id/rate', async (req) => {
@@ -1267,7 +1402,7 @@ export function createBackend(options) {
     const score = req.body?.score === 'bad' ? 'bad' : 'good';
     const comment = cleanText(req.body?.comment, 2000);
     // The same rating again changes nothing and writes nothing.
-    if (ticket.csat && ticket.csat.score === score && (ticket.csat.comment || '') === comment) return { ticket: publicTicket(ticket, p.meta) };
+    if (ticket.csat && ticket.csat.score === score && (ticket.csat.comment || '') === comment) return { ticket: publicTicket(ticket, p) };
     await rateLimit(p.K, 'rate', `${ipOf(req)}:${id}`, 5, 3600);
     const now = store.now();
     const csat = { score, comment, at: now };
@@ -1276,7 +1411,7 @@ export function createBackend(options) {
     const actor = { type: 'customer', id: null, userId: actorUser?.id || ticket.requester, name: actorUser?.name || 'Customer' };
     // Through the usual update, so triggers on satisfaction run and notify.
     const res = await updateTicket(env, p.desk, p, id, { csat }, actor);
-    return { ticket: publicTicket(res.ticket, p.meta) };
+    return { ticket: publicTicket(res.ticket, p) };
   });
 
   routes.get('/p/:desk/mine', async (req) => {
@@ -1295,7 +1430,7 @@ export function createBackend(options) {
       const tickets = await store.getMany(ids.map((i) => p.K.ticket(i)));
       return {
         requests: tickets.filter((t) => t && !t.deleted && !t.spam && (org ? t.org === org : t.requester === customer.user.id))
-          .map((t) => publicTicket(t, p.meta)).sort((a, b) => b.updatedAt - a.updatedAt),
+          .map((t) => publicTicket(t, p)).sort((a, b) => b.updatedAt - a.updatedAt),
       };
     }
     if (p.meta.portal?.signInRequired) {
@@ -1307,7 +1442,7 @@ export function createBackend(options) {
     const tickets = await store.getMany(ids.map((i) => p.K.ticket(i)));
     return {
       // The index can outlive a change of requester; the ticket has the final say.
-      requests: tickets.filter((t) => t && !t.deleted && !t.spam && t.submitterPuter === who.uuid).map((t) => ({ ...publicTicket(t, p.meta), key: t.key })).sort((a, b) => b.updatedAt - a.updatedAt),
+      requests: tickets.filter((t) => t && !t.deleted && !t.spam && t.submitterPuter === who.uuid).map((t) => ({ ...publicTicket(t, p), key: t.key })).sort((a, b) => b.updatedAt - a.updatedAt),
     };
   });
 

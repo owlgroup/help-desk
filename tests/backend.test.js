@@ -349,8 +349,73 @@ describe('help center', () => {
     await t.ok(null, 'POST', `/p/${desk}/requests/1/comments`, { key: sent.key, body: 'Thanks, still broken' });
     const repliedAt = t.now;
     const { ticket } = await t.ok(AGENT, 'GET', `/api/d/${desk}/tickets/1`);
-    expect(ticket.status).toBe('open');
+    expect(ticket.status).toBe('pending');
     expect(ticket.lastCustomerAt).toBe(repliedAt);
+  });
+
+  it('allows only open requests to be edited and keeps non-portal fields intact', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    await t.ok(OWNER, 'PUT', `${D}/cfg/fields`, { value: [
+      { id: 'order', title: 'Order number', type: 'text', active: true, portal: true, required: true },
+      { id: 'internal', title: 'Internal field', type: 'text', active: true, portal: false, required: false },
+    ] });
+    const sent = await t.ok(null, 'POST', `${P}/requests`, {
+      name: 'Pat', email: 'pat@home.net', subject: 'Order help', description: 'Original details', fields: { order: 'A-1' },
+    });
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { fields: { internal: 'keep this' } } });
+
+    const edited = await t.ok(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Updated order help', description: 'Updated details', fields: { order: 'B-2' },
+    });
+    expect(edited.ticket).toMatchObject({
+      subject: 'Updated order help', status: 'open', portalDescription: 'Updated details', fields: { order: 'B-2' },
+    });
+    expect(edited.events[0].html).toBe('<p>Updated details</p>');
+    const stored = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(stored.ticket.fields).toEqual({ order: 'B-2', internal: 'keep this' });
+    expect((await t.call(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Invalid field', description: 'No', fields: { internal: 'nope' },
+    })).status).toBe(400);
+
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'pending' } });
+    expect((await t.call(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Locked', description: 'Locked', fields: { order: 'C-3' },
+    })).status).toBe(409);
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'solved' } });
+    expect((await t.call(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Locked', description: 'Locked', fields: { order: 'C-3' },
+    })).status).toBe(409);
+  });
+
+  it('accepts image-only replies and preserves InProgress and Done statuses', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    const sent = await t.ok(null, 'POST', `${P}/requests`, { email: 'pat@home.net', subject: 'Broken', description: 'It broke' });
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const upload = await t.ok(null, 'POST', `${P}/files`, null, {
+      raw: new Blob([bytes], { type: 'image/png' }),
+      headers: { 'content-type': 'image/png', 'x-file-name': 'reply.png', 'x-real-ip': '4.4.4.5' },
+    });
+    const attachments = [{ id: upload.id, uploadToken: upload.uploadToken }];
+
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'pending' } });
+    await t.ok(null, 'POST', `${P}/requests/${sent.id}/comments`, { key: sent.key, body: '', attachments });
+    let stored = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(stored.ticket.status).toBe('pending');
+    let view = await t.ok(null, 'GET', `${P}/requests/${sent.id}?key=${sent.key}`);
+    expect(view.events.at(-1).attachments[0].name).toBe('reply.png');
+
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'solved' } });
+    await t.ok(null, 'POST', `${P}/requests/${sent.id}/comments`, { key: sent.key, body: 'Still need help', attachments });
+    stored = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(stored.ticket.status).toBe('solved');
+    view = await t.ok(null, 'GET', `${P}/requests/${sent.id}?key=${sent.key}`);
+    expect(view.events.at(-1).attachments[0].name).toBe('reply.png');
   });
 
   it('rate limits anonymous requests per address', async () => {
@@ -498,5 +563,45 @@ describe('attachments', () => {
     const res = await t.call(AGENT, 'GET', `/api/d/${desk}/files/${up.id}`);
     expect(await res.response.text()).toBe('hello');
     expect((await t.call(STRANGER, 'GET', `/api/d/${desk}/files/${up.id}`)).status).toBe(403);
+  });
+
+  it('lets a portal visitor attach an uploaded image to a request', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const image = new Blob([imageBytes], { type: 'image/png' });
+    const upload = await t.ok(null, 'POST', `/p/${desk}/files`, null, {
+      raw: image,
+      headers: { 'content-type': 'image/png', 'x-file-name': 'screen.png', 'x-real-ip': '4.4.4.4' },
+    });
+    expect(upload.type).toBe('image/png');
+
+    const invalid = await t.call(null, 'POST', `/p/${desk}/requests`, {
+      name: 'Pat', email: 'pat@home.net', subject: 'Broken', description: 'See image',
+      attachments: [{ id: upload.id, uploadToken: 'x'.repeat(24) }],
+    }, { headers: { 'x-real-ip': '4.4.4.4' } });
+    expect(invalid.status).toBe(400);
+
+    const sent = await t.ok(null, 'POST', `/p/${desk}/requests`, {
+      name: 'Pat', email: 'pat@home.net', subject: 'Broken', description: 'See image',
+      attachments: [{ id: upload.id, uploadToken: upload.uploadToken }],
+    }, { headers: { 'x-real-ip': '4.4.4.4' } });
+    const request = await t.ok(null, 'GET', `/p/${desk}/requests/${sent.id}?key=${sent.key}`);
+    expect(request.events[0].attachments).toEqual([
+      { id: upload.id, name: 'screen.png', size: image.size, type: 'image/png' },
+    ]);
+    const file = await t.call(null, 'GET', `/p/${desk}/files/${upload.id}?ticket=${sent.id}&key=${sent.key}`);
+    expect([...new Uint8Array(await file.response.arrayBuffer())]).toEqual([...imageBytes]);
+  });
+
+  it('rejects portal uploads that are not real supported images', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const res = await t.call(null, 'POST', `/p/${desk}/files`, null, {
+      raw: new Blob(['not an image'], { type: 'image/png' }),
+      headers: { 'content-type': 'image/png', 'x-real-ip': '5.5.5.5' },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('file');
   });
 });

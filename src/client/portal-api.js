@@ -80,14 +80,19 @@ export class PortalApi {
     }
   }
 
-  async call(method, path, { body = null, session = false, raw = false } = {}) {
+  async call(method, path, { body = null, session = false, raw = false, headers = {} } = {}) {
     const url = `${this.origin}${this.base}${path}`;
-    const init = { method, headers: {} };
+    const init = { method, headers: { ...headers } };
     const token = this.customerToken();
     if (token) init.headers.Authorization = `Bearer ${token}`;
     if (body !== null) {
-      init.headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
+      if (typeof Blob !== 'undefined' && body instanceof Blob) {
+        init.headers['Content-Type'] ||= body.type || 'application/octet-stream';
+        init.body = body;
+      } else {
+        init.headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
     }
     let res;
     try {
@@ -108,6 +113,12 @@ export class PortalApi {
   article(id) { return this.call('GET', `/articles/${id}`); }
   vote(id, up) { return this.call('POST', `/articles/${id}/vote`, { body: { up: !!up } }); }
   submit(fields) { return this.call('POST', '/requests', { body: fields, session: true }); }
+  upload(file) {
+    return this.call('POST', '/files', {
+      body: file,
+      headers: { 'X-File-Name': encodeURIComponent(file.name || 'image') },
+    });
+  }
   async login(email, password) {
     const result = await this.call('POST', '/auth/login', { body: { email, password } });
     this.setCustomerToken(result.token);
@@ -127,7 +138,12 @@ export class PortalApi {
     }
   }
   request(id, key) { return this.call('GET', `/requests/${id}${key ? `?key=${encodeURIComponent(key)}` : ''}`, { session: true }); }
-  reply(id, key, text) { return this.call('POST', `/requests/${id}/comments`, { body: { key, body: text }, session: true }); }
+  editRequest(id, key, fields) {
+    return this.call('POST', `/requests/${id}/edit`, { body: { key, ...fields }, session: true });
+  }
+  reply(id, key, text, attachments = []) {
+    return this.call('POST', `/requests/${id}/comments`, { body: { key, body: text, attachments }, session: true });
+  }
   solve(id, key) { return this.call('POST', `/requests/${id}/solve`, { body: { key }, session: true }); }
   rate(id, key, score, comment) { return this.call('POST', `/requests/${id}/rate`, { body: { key, score, comment }, session: true }); }
   mine() { return this.call('GET', '/mine', { session: true }); }

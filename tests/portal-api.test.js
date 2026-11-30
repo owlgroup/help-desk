@@ -84,6 +84,42 @@ describe('PortalApi', () => {
     await expect(api.request(9, 'bad')).rejects.toMatchObject({ status: 403, code: 'forbidden' });
   });
 
+  it('uploads image bytes without JSON encoding', async () => {
+    let request;
+    const fetchImpl = async (url, init) => {
+      request = { url, init };
+      return new Response(JSON.stringify({ id: 'image12345', uploadToken: 't'.repeat(24) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    const api = new PortalApi('hd-abc', 'desk1234', { fetchImpl });
+    const image = new Blob(['image bytes'], { type: 'image/png' });
+    Object.defineProperty(image, 'name', { value: 'screen.png' });
+    await api.upload(image);
+    expect(request.url).toBe('https://hd-abc.puter.work/p/desk1234/files');
+    expect(request.init.body).toBe(image);
+    expect(request.init.headers['Content-Type']).toBe('image/png');
+    expect(request.init.headers['X-File-Name']).toBe('screen.png');
+  });
+
+  it('sends request edits and reply attachment tokens', async () => {
+    const calls = [];
+    const api = new PortalApi('hd-abc', 'desk1234', {
+      fetchImpl: async (url, init) => {
+        calls.push({ url, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    });
+    await api.editRequest(4, 'request-key', { subject: 'Updated', description: 'Details', fields: { order: 'B-2' } });
+    await api.reply(4, 'request-key', '', [{ id: 'image12345', uploadToken: 't'.repeat(24) }]);
+    expect(calls.map((call) => call.url)).toEqual([
+      'https://hd-abc.puter.work/p/desk1234/requests/4/edit',
+      'https://hd-abc.puter.work/p/desk1234/requests/4/comments',
+    ]);
+    expect(calls[0].body).toEqual({ key: 'request-key', subject: 'Updated', description: 'Details', fields: { order: 'B-2' } });
+    expect(calls[1].body).toEqual({ key: 'request-key', body: '', attachments: [{ id: 'image12345', uploadToken: 't'.repeat(24) }] });
+  });
+
   it('reports network failures as offline', async () => {
     const api = new PortalApi('hd-abc', 'desk1234', { fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
     api.signedIn = () => false;
@@ -195,7 +231,8 @@ describe('help center helpers', () => {
   });
 
   it('labels public statuses', () => {
-    expect(statusLabel('pending')).toBe('Awaiting your reply');
+    expect(statusLabel('pending')).toBe('InProgress');
+    expect(statusLabel('solved')).toBe('Done');
     expect(statusLabel('weird')).toBe('Open');
   });
 });

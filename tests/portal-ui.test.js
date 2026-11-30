@@ -32,10 +32,11 @@ async function mount(hash, routes, info = baseInfo()) {
     const u = new URL(url);
     const method = init.method || 'GET';
     calls.push(`${method} ${u.pathname}`);
-    requests.push({ method, path: u.pathname, headers: init.headers || {} });
+    const body = typeof Blob !== 'undefined' && init.body instanceof Blob ? init.body : init.body ? JSON.parse(init.body) : null;
+    requests.push({ method, path: u.pathname, headers: init.headers || {}, body });
     if (u.pathname === '/p/desk111') return json(info);
     if (u.pathname === '/p/desk111/articles') return json({ articles: [] });
-    const res = await routes?.(method, u.pathname, init.body ? JSON.parse(init.body) : null);
+    const res = await routes?.(method, u.pathname, body, init);
     return res || json({}, 404);
   });
   calls.requests = requests;
@@ -48,6 +49,38 @@ async function mount(hash, routes, info = baseInfo()) {
 }
 
 describe('request form', () => {
+  it('uploads selected images and includes their upload tokens in the request', async () => {
+    let submitted;
+    const calls = await mount('#/help/hd-a/desk111/new', (method, path, body) => {
+      if (method === 'POST' && path === '/p/desk111/files') {
+        expect(body).toBeInstanceOf(Blob);
+        return json({ id: 'image12345', name: 'screen.png', size: body.size, type: 'image/png', uploadToken: 't'.repeat(24) });
+      }
+      if (method === 'POST' && path === '/p/desk111/requests') {
+        submitted = body;
+        return json({ id: 9, key: KEY });
+      }
+      return null;
+    });
+    const imageInput = root.querySelector('input[type=file]');
+    const image = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], 'screen.png', { type: 'image/png' });
+    Object.defineProperty(imageInput, 'files', { configurable: true, value: [image] });
+    imageInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick(20);
+    expect(calls).toContain('POST /p/desk111/files');
+    expect(root.querySelector('.hc-upload-name')?.textContent).toBe('screen.png');
+
+    root.querySelector('input[type=email]').value = 'pat@example.test';
+    root.querySelector('input[autocomplete=name]').value = 'Pat';
+    root.querySelector('input[maxlength="200"]').value = 'Cannot open page';
+    root.querySelector('textarea').value = 'See attached screenshot';
+    root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await tick(20);
+
+    expect(calls).toContain('POST /p/desk111/requests');
+    expect(submitted.attachments).toEqual([{ id: 'image12345', uploadToken: 't'.repeat(24) }]);
+  });
+
   it('requires a required checkbox before sending', async () => {
     const info = baseInfo();
     info.fields = [{ id: 'terms', title: 'I accept the terms', type: 'checkbox', required: true }];
@@ -131,6 +164,11 @@ describe('sign-in required', () => {
 });
 
 describe('navigation', () => {
+  it('does not link customers from the help center to agent desk creation', async () => {
+    await mount('#/help/hd-a/desk111');
+    expect([...root.querySelectorAll('.hc-footer a')].some((a) => a.textContent === 'Agent sign in')).toBe(false);
+  });
+
   it('starts each page at the top', async () => {
     await mount('#/help/hd-a/desk111');
     root.scrollTop = 800;
@@ -199,6 +237,88 @@ describe('request page', () => {
     expect(send.disabled).toBe(true);
     send.click();
     await tick(20);
+    expect(state.posts).toBe(1);
+  });
+
+  it('lets customers edit an Open request and its portal fields', async () => {
+    const info = baseInfo();
+    info.fields = [{ id: 'order', title: 'Order number', type: 'text', portal: true, required: true }];
+    const state = {
+      posts: 0,
+      ticket: ticket({ portalDescription: 'Original details', fields: { order: 'A-1' } }),
+      events: [{ id: 'a', at: 1, html: '<p>Original details</p>', by: { type: 'customer', name: 'Ann' } }],
+    };
+    let edited;
+    await mount(hash, (method, path, body) => {
+      if (path.endsWith('/edit') && method === 'POST') {
+        edited = body;
+        state.ticket = { ...state.ticket, subject: body.subject, portalDescription: body.description, fields: body.fields };
+        state.posts++;
+        return json({ ticket: state.ticket, events: [{ id: 'b', at: 2, html: '<p>Updated details</p>', by: { type: 'customer', name: 'Ann' } }] });
+      }
+      return requestRoutes(state)(method, path, body);
+    }, info);
+
+    root.querySelector('.hc-req-status .btn').click();
+    const form = root.querySelector('.hc-edit-form');
+    const inputs = form.querySelectorAll('input');
+    const description = form.querySelector('textarea');
+    inputs[0].value = 'Updated subject';
+    inputs[1].value = 'B-2';
+    description.value = 'Updated details';
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await tick(20);
+
+    expect(edited).toMatchObject({
+      key: KEY, subject: 'Updated subject', description: 'Updated details', fields: { order: 'B-2' },
+    });
+    expect(state.posts).toBe(1);
+    expect(root.querySelector('.hc-req-head h1').textContent).toBe('Updated subject');
+    expect(root.querySelector('.hc-req-status .btn')).not.toBeNull();
+  });
+
+  it('shows InProgress and prevents editing until an admin reopens the request', async () => {
+    const state = { posts: 0, ticket: ticket({ status: 'pending' }), events: [] };
+    await mount(hash, requestRoutes(state));
+    expect(root.querySelector('.hc-pill').textContent).toBe('InProgress');
+    expect(root.querySelector('.hc-req-status .btn')).toBeNull();
+    expect(root.textContent).toContain('Reply and ask the help desk team');
+  });
+
+  it('shows Done and does not offer editing', async () => {
+    const state = { posts: 0, ticket: ticket({ status: 'solved' }), events: [] };
+    await mount(hash, requestRoutes(state));
+    expect(root.querySelector('.hc-pill').textContent).toBe('Done');
+    expect(root.querySelector('.hc-req-status .btn')).toBeNull();
+    expect(root.textContent).toContain('Replying will not reopen it');
+  });
+
+  it('uploads images with a customer reply, including image-only replies', async () => {
+    const state = { posts: 0, ticket: ticket(), events: [{ id: 'a', at: 1, html: '<p>hi</p>', by: { type: 'customer', name: 'Ann' } }] };
+    let reply;
+    const calls = await mount(hash, (method, path, body) => {
+      if (method === 'POST' && path.endsWith('/files')) {
+        return json({ id: 'image12345', name: 'reply.png', size: body.size, type: 'image/png', uploadToken: 't'.repeat(24) });
+      }
+      if (method === 'POST' && path.endsWith('/comments')) {
+        reply = body;
+        state.posts++;
+        return json({ ticket: state.ticket });
+      }
+      return requestRoutes(state)(method, path, body);
+    });
+    const imageInput = root.querySelector('.hc-reply input[type=file]');
+    const image = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], 'reply.png', { type: 'image/png' });
+    Object.defineProperty(imageInput, 'files', { configurable: true, value: [image] });
+    imageInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick(20);
+    expect(calls).toContain('POST /p/desk111/files');
+    expect(root.querySelector('.hc-reply .hc-upload-name')?.textContent).toBe('reply.png');
+    root.querySelector('.hc-reply .btn-primary').click();
+    await tick(20);
+    expect(reply).toMatchObject({
+      key: KEY, body: '', attachments: [{ id: 'image12345', uploadToken: 't'.repeat(24) }],
+    });
     expect(state.posts).toBe(1);
   });
 

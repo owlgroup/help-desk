@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="300" viewBox="0 0 1040 300" role="img" aria-labelledby="title desc">
+  <title id="title">Trạng thái request</title>
+  <desc id="desc">Open cho phép khách hàng chỉnh sửa. InProgress yêu cầu nhờ đội hỗ trợ mở lại. Done không cho chỉnh sửa.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#758195"/>
+    </marker>
+    <style>
+      text { font-family: Arial, sans-serif; fill: #202633; }
+      .title { font-size: 22px; font-weight: 700; }
+      .body { font-size: 16px; }
+      .small { font-size: 14px; fill: #4b5565; }
+    </style>
+  </defs>
+  <rect width="1040" height="300" rx="18" fill="#f5f7fb"/>
+  <rect x="28" y="46" width="286" height="206" rx="14" fill="#fff" stroke="#3554d1" stroke-width="2"/>
+  <rect x="377" y="46" width="286" height="206" rx="14" fill="#fff" stroke="#d28a16" stroke-width="2"/>
+  <rect x="726" y="46" width="286" height="206" rx="14" fill="#fff" stroke="#20835c" stroke-width="2"/>
+  <path d="M322 149H365" fill="none" stroke="#758195" stroke-width="3" marker-end="url(#arrow)"/>
+  <path d="M671 149H714" fill="none" stroke="#758195" stroke-width="3" marker-end="url(#arrow)"/>
+  <rect x="52" y="67" width="82" height="30" rx="15" fill="#e9edff"/>
+  <text x="93" y="88" text-anchor="middle" font-size="15" font-weight="700" fill="#2945b2">OPEN</text>
+  <text class="title" x="52" y="132">Có thể chỉnh sửa</text>
+  <text class="body" x="52" y="168">Sửa tiêu đề, mô tả</text>
+  <text class="body" x="52" y="193">và trường Help Center.</text>
+  <text class="small" x="52" y="224">Lưu thay đổi để cập nhật request.</text>
+  <rect x="401" y="67" width="118" height="30" rx="15" fill="#fff2d9"/>
+  <text x="460" y="88" text-anchor="middle" font-size="15" font-weight="700" fill="#8a5708">INPROGRESS</text>
+  <text class="title" x="401" y="132">Đang xử lý</text>
+  <text class="body" x="401" y="168">Trả lời và nhờ đội</text>
+  <text class="body" x="401" y="193">hỗ trợ mở lại để sửa.</text>
+  <text class="small" x="401" y="224">Trả lời không tự mở lại request.</text>
+  <rect x="750" y="67" width="78" height="30" rx="15" fill="#e0f3e8"/>
+  <text x="789" y="88" text-anchor="middle" font-size="15" font-weight="700" fill="#176544">DONE</text>
+  <text class="title" x="750" y="132">Đã hoàn tất</text>
+  <text class="body" x="750" y="168">Không thể chỉnh sửa</text>
+  <text class="body" x="750" y="193">request đã hoàn tất.</text>
+  <text class="small" x="750" y="224">Vấn đề mới? Tạo request mới.</text>
+</svg>
