@@ -15,6 +15,7 @@
     "check:licenses": "node tools/check-licenses.mjs"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.0",
     "lucide": "1.55.0"
   },
   "devDependencies": {

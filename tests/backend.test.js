@@ -276,22 +276,30 @@ describe('help center', () => {
     expect(res.body.message).toBe('Temporary password creation failed while saving customer credentials.');
   });
 
-  it('reports the Web Crypto error type if password hashing fails', async () => {
+  it('falls back to compatible PBKDF2 when Web Crypto does not support it', async () => {
     const { vi } = await import('vitest');
     const t = makeBackend();
     const desk = await makeDesk(t);
     const D = `/api/d/${desk}`;
     const { user } = await t.ok(OWNER, 'POST', `${D}/users`, { name: 'Pat One', email: 'pat@home.net' });
     const deriveBits = vi.spyOn(crypto.subtle, 'deriveBits').mockRejectedValue(new DOMException('unsupported', 'NotSupportedError'));
+    let temporaryPassword;
 
     try {
-      const res = await t.call(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
-
-      expect(res.status).toBe(500);
-      expect(res.body.message).toBe('Temporary password creation failed while hashing the password (NotSupportedError).');
+      ({ temporaryPassword } = await t.ok(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {}));
     } finally {
       deriveBits.mockRestore();
     }
+
+    const auth = await t.kv.get(deskKeys(desk).customerAuth(user.id));
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(temporaryPassword), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode(auth.salt),
+      iterations: auth.iterations,
+    }, key, 256);
+    expect(auth.passwordHash).toBe([...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join(''));
   });
 
   it('issues temporary passwords, requires a change, and revokes the old session', async () => {
@@ -307,6 +315,14 @@ describe('help center', () => {
     const auth = await t.kv.get(deskKeys(desk).customerAuth(user.id));
     expect(auth.mustChangePassword).toBe(true);
     expect(auth.passwordHash).not.toBe(temporaryPassword);
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(temporaryPassword), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode(auth.salt),
+      iterations: auth.iterations,
+    }, key, 256);
+    expect(auth.passwordHash).toBe([...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join(''));
     expect((await t.call(null, 'POST', `${P}/auth/login`, { email: user.email, password: 'wrong-password' })).status).toBe(401);
     const login = await t.ok(null, 'POST', `${P}/auth/login`, { email: user.email, password: temporaryPassword });
     expect(login.customer).toMatchObject({ id: user.id, email: user.email, mustChangePassword: true });

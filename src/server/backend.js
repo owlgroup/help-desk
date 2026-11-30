@@ -7,6 +7,8 @@
  */
 import { deskKeys, idFromKey, PRESENCE_TTL_SECONDS } from '../shared/keys.js';
 import { randomId, secret, isId, sha256 } from '../shared/ids.js';
+import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
+import { sha256 as sha256Hash } from '@noble/hashes/sha2.js';
 import {
   LIMITS, ValidationError, cleanLine, cleanText, normEmail, normTags, normDomain, ROLES, isEmail, cleanFieldValue,
 } from '../shared/model.js';
@@ -31,8 +33,22 @@ const CUSTOMER_PASSWORD_ITERATIONS = 310_000;
 const CUSTOMER_SESSION_TTL = 30 * 24 * 3600;
 
 async function passwordHash(password, salt, iterations = CUSTOMER_PASSWORD_ITERATIONS) {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode(salt), iterations }, key, 256);
+  const passwordBytes = new TextEncoder().encode(password);
+  const saltBytes = new TextEncoder().encode(salt);
+  let bits;
+
+  if (globalThis.crypto?.subtle) {
+    try {
+      const key = await crypto.subtle.importKey('raw', passwordBytes, 'PBKDF2', false, ['deriveBits']);
+      bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: saltBytes, iterations }, key, 256);
+    } catch (error) {
+      if (error?.name !== 'NotSupportedError') throw error;
+    }
+  }
+
+  if (!bits) {
+    bits = await pbkdf2Async(sha256Hash, passwordBytes, saltBytes, { c: iterations, dkLen: 32 });
+  }
   return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
