@@ -11,6 +11,7 @@ An open-source help desk for answering customer requests as a team: a shared tic
 - **Collaboration**: invite agents with a link, administrator and agent roles, groups, presence ("is viewing", "is typing") on tickets, and live updates from the change feed.
 - **Customers and organizations**: profiles, notes, time zones, CSV import and export, and organizations matched by email domain.
 - **Help center**: a public, branded site with knowledge base articles, search, article feedback, a request form with image attachments, "My requests", replies with images, solving and satisfaction ratings. Customers see requests as Open, InProgress or Done; they can edit request details and portal fields while Open, must ask the help desk team to reopen an InProgress request, and cannot edit a Done request. Admins issue customers a temporary password to sign in; customers must change it on first use. Members of the same organization can view and update its requests.
+- **Customer guide**: [send a request (Word)](docs/huong-dan-user-tao-request-vi.docx), with screenshots and step-by-step instructions in Vietnamese.
 - **Automation**: macros, triggers (with email notifications to requesters), views, ticket fields, service level targets, and auto-close of solved tickets.
 - **Reports**: created and solved trends, backlog, first reply and resolution times, satisfaction, SLA achievement, busiest hours, agents and tags.
 - **Writing assistant**: optional AI summaries and reply drafting through Puter AI, run on the agent's own account and only on request.
