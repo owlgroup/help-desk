@@ -14,28 +14,35 @@ const baseInfo = () => ({ desk: 'desk111', name: 'Acme', portal: { enabled: true
 const ticket = (over = {}) => ({ id: 5, subject: 'Help', status: 'open', createdAt: 1, updatedAt: 1, csat: null, csatEnabled: true, followUp: null, ...over });
 
 let root = null;
+let destroyPortal = null;
 afterEach(() => {
+  destroyPortal?.();
+  destroyPortal = null;
   root?.remove();
   root = null;
+  localStorage.removeItem('help-desk:portal:hd-a/desk111:customer-session');
   vi.useRealTimers();
 });
 
 /** Mount the help center at `hash` with `routes(method, path, body)` answering fetches. */
 async function mount(hash, routes, info = baseInfo()) {
   const calls = [];
+  const requests = [];
   globalThis.fetch = vi.fn(async (url, init = {}) => {
     const u = new URL(url);
     const method = init.method || 'GET';
     calls.push(`${method} ${u.pathname}`);
+    requests.push({ method, path: u.pathname, headers: init.headers || {} });
     if (u.pathname === '/p/desk111') return json(info);
     if (u.pathname === '/p/desk111/articles') return json({ articles: [] });
     const res = await routes?.(method, u.pathname, init.body ? JSON.parse(init.body) : null);
     return res || json({}, 404);
   });
+  calls.requests = requests;
   location.hash = hash;
   root = document.createElement('div');
   document.body.append(root);
-  mountPortal(root, parse());
+  destroyPortal = mountPortal(root, parse()).destroy;
   await tick(20);
   return calls;
 }
@@ -63,21 +70,63 @@ describe('request form', () => {
 });
 
 describe('sign-in required', () => {
-  it('offers to sign in instead of a form that cannot be sent', async () => {
+  it('requires an administrator-issued customer account instead of a Puter account', async () => {
     const info = baseInfo();
     info.portal.signInRequired = true;
-    let signedIn = false;
-    window.puter = { auth: { isSignedIn: () => signedIn, signIn: async () => { signedIn = true; }, getUser: async () => ({ uuid: 'u1', username: 'ann', email: 'ann@x.io' }) } };
-    try {
-      await mount('#/help/hd-a/desk111/new', null, info);
-      expect(root.querySelector('form')).toBeNull();
-      const btn = [...root.querySelectorAll('button')].find((b) => b.textContent === 'Sign in with Puter');
-      btn.click();
-      await tick(30);
-      expect(root.querySelector('form.hc-form')).toBeTruthy();
-    } finally {
-      delete window.puter;
-    }
+    await mount('#/help/hd-a/desk111/new', null, info);
+    expect(root.querySelector('form')).toBeNull();
+    expect(root.querySelector('.hc-card a[href$="/login"]')?.textContent).toBe('Customer sign in');
+  });
+
+  it('signs in with an administrator-issued account and loads its requests', async () => {
+    const info = baseInfo();
+    info.portal.signInRequired = true;
+    const calls = await mount('#/help/hd-a/desk111/login', (method, path) => {
+      if (method === 'POST' && path.endsWith('/auth/login')) {
+        return json({ token: 'c'.repeat(48), customer: { id: 8, name: 'Pat', email: 'pat@example.test' } });
+      }
+      if (method === 'GET' && path.endsWith('/mine')) return json({ requests: [] });
+      return null;
+    }, info);
+    root.querySelector('input[type=email]').value = 'pat@example.test';
+    root.querySelector('input[type=password]').value = 'long-enough-password';
+    root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await tick(30);
+    expect(calls).toContain('POST /p/desk111/auth/login');
+    expect(calls).toContain('GET /p/desk111/mine');
+    expect(calls.requests.find((r) => r.path.endsWith('/mine')).headers.Authorization).toBe(`Bearer ${'c'.repeat(48)}`);
+    expect(localStorage.getItem('help-desk:portal:hd-a/desk111:customer-session')).toBe('c'.repeat(48));
+    expect(root.textContent).toContain('No requests yet');
+  });
+
+  it('forces a temporary-password change before loading customer requests', async () => {
+    const info = baseInfo();
+    info.portal.signInRequired = true;
+    const calls = await mount('#/help/hd-a/desk111/login', (method, path) => {
+      if (method === 'POST' && path.endsWith('/auth/login')) {
+        return json({ token: 'c'.repeat(48), customer: { id: 8, name: 'Pat', email: 'pat@example.test', mustChangePassword: true } });
+      }
+      if (method === 'POST' && path.endsWith('/auth/change-password')) {
+        return json({ token: 'n'.repeat(48), customer: { id: 8, name: 'Pat', mustChangePassword: false } });
+      }
+      if (method === 'GET' && path.endsWith('/mine')) return json({ requests: [] });
+      return null;
+    }, info);
+    root.querySelector('input[type=email]').value = 'pat@example.test';
+    root.querySelector('input[type=password]').value = 'temporary-password';
+    root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await tick(30);
+    expect(root.querySelector('h1')?.textContent).toBe('Change your temporary password');
+
+    const passwords = root.querySelectorAll('input[type=password]');
+    passwords[0].value = 'temporary-password';
+    passwords[1].value = 'a-new-secure-password';
+    passwords[2].value = 'a-new-secure-password';
+    root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await tick(40);
+    expect(calls).toContain('POST /p/desk111/auth/change-password');
+    expect(calls).toContain('GET /p/desk111/mine');
+    expect(root.textContent).toContain('No requests yet');
   });
 });
 
@@ -104,7 +153,7 @@ describe('navigation', () => {
     location.hash = '#/help/hd-a/desk111/articles/1';
     root = document.createElement('div');
     document.body.append(root);
-    mountPortal(root, parse());
+    destroyPortal = mountPortal(root, parse()).destroy;
     await tick(10);
     location.hash = '#/help/hd-a/desk111/articles/2';
     await tick(10);
@@ -219,7 +268,7 @@ describe('loading', () => {
     location.hash = '#/help/hd-a/desk111/articles/1';
     root = document.createElement('div');
     document.body.append(root);
-    mountPortal(root, parse());
+    destroyPortal = mountPortal(root, parse()).destroy;
     await tick(250);
     const spinner = root.querySelector('main .hc-loading');
     expect(spinner && !spinner.hidden).toBe(true);

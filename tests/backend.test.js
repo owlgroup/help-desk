@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { makeBackend, makeDesk, OWNER, AGENT, STRANGER } from './helpers.js';
+import { deskKeys } from '../src/shared/keys.js';
 
 describe('desks and membership', () => {
   it('creates a desk with defaults and makes the creator its owner', async () => {
@@ -247,6 +248,87 @@ describe('customers and organizations', () => {
 });
 
 describe('help center', () => {
+  it('issues temporary passwords, requires a change, and revokes the old session', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    await t.ok(OWNER, 'PUT', `${D}/meta`, { portal: { enabled: true, title: 'Acme Help', signInRequired: true } });
+    const { user } = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Pat One', email: 'pat@home.net' });
+    expect((await t.call(AGENT, 'POST', `${D}/users/${user.id}/temporary-password`, {})).status).toBe(403);
+    const { temporaryPassword } = await t.ok(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+    expect(temporaryPassword).toHaveLength(24);
+    const auth = await t.kv.get(deskKeys(desk).customerAuth(user.id));
+    expect(auth.mustChangePassword).toBe(true);
+    expect(auth.passwordHash).not.toBe(temporaryPassword);
+    expect((await t.call(null, 'POST', `${P}/auth/login`, { email: user.email, password: 'wrong-password' })).status).toBe(401);
+    const login = await t.ok(null, 'POST', `${P}/auth/login`, { email: user.email, password: temporaryPassword });
+    expect(login.customer).toMatchObject({ id: user.id, email: user.email, mustChangePassword: true });
+    const headers = { authorization: `Bearer ${login.token}` };
+    expect((await t.call(null, 'GET', `${P}/mine`, null, { headers })).status).toBe(403);
+    expect((await t.call(null, 'POST', `${P}/requests`, { subject: 'Blocked', description: 'Must change first' }, { headers })).status).toBe(403);
+    expect((await t.call(null, 'POST', `${P}/auth/change-password`, {
+      currentPassword: 'wrong-password', password: 'a-new-secure-password',
+    }, { headers })).status).toBe(400);
+    expect((await t.call(null, 'POST', `${P}/auth/change-password`, {
+      currentPassword: temporaryPassword, password: temporaryPassword,
+    }, { headers })).status).toBe(400);
+    const changed = await t.ok(null, 'POST', `${P}/auth/change-password`, {
+      currentPassword: temporaryPassword, password: 'a-new-secure-password',
+    }, { headers });
+    expect(changed.customer.mustChangePassword).toBe(false);
+    expect(changed.token).not.toBe(login.token);
+    expect((await t.call(null, 'GET', `${P}/mine`, null, { headers })).status).toBe(401);
+    const account = await t.ok(null, 'GET', `${P}/auth/account`, null, { headers: { authorization: `Bearer ${changed.token}` } });
+    expect(account.customer.mustChangePassword).toBe(false);
+  });
+
+  it('shares requests with customers in the same organization only', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    await t.ok(OWNER, 'PUT', `${D}/meta`, { portal: { enabled: true, signInRequired: true } });
+    const { org } = await t.ok(OWNER, 'POST', `${D}/orgs`, { name: 'Client Inc', domains: 'client.test' });
+    const first = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Pat One', email: 'one@client.test' });
+    const second = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Pat Two', email: 'two@client.test' });
+    const outsider = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Other', email: 'other@elsewhere.test' });
+    expect(first.user.org).toBe(org.id);
+    expect(second.user.org).toBe(org.id);
+
+    async function signIn(user) {
+      const { temporaryPassword } = await t.ok(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+      const login = await t.ok(null, 'POST', `${P}/auth/login`, { email: user.email, password: temporaryPassword });
+      return t.ok(null, 'POST', `${P}/auth/change-password`, {
+        currentPassword: temporaryPassword, password: `new-password-${user.id}-secure`,
+      }, { headers: { authorization: `Bearer ${login.token}` } });
+    }
+
+    const firstSession = await signIn(first.user);
+    const sent = await t.ok(null, 'POST', `${P}/requests`, {
+      name: 'Ignored name', email: 'ignored@elsewhere.test', subject: 'Organization request', description: 'Please help',
+    }, { headers: { authorization: `Bearer ${firstSession.token}` } });
+    const { ticket } = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(ticket.requester).toBe(first.user.id);
+    expect(ticket.org).toBe(org.id);
+
+    const K = deskKeys(desk);
+    await t.kv.del(K.orgTicket(org.id, ticket.id));
+    const secondSession = await signIn(second.user);
+    const mine = await t.ok(null, 'GET', `${P}/mine`, null, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    expect(mine.requests.map((request) => request.id)).toEqual([ticket.id]);
+    const shared = await t.ok(null, 'GET', `${P}/requests/${ticket.id}`, null, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    expect(shared.ticket.subject).toBe('Organization request');
+    await t.ok(null, 'POST', `${P}/requests/${ticket.id}/comments`, { body: 'Reply from a teammate' }, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    const afterReply = await t.ok(null, 'GET', `${P}/requests/${ticket.id}`, null, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    expect(afterReply.events.at(-1).by.name).toBe('Pat Two');
+
+    const outsiderSession = await signIn(outsider.user);
+    expect((await t.call(null, 'GET', `${P}/requests/${ticket.id}`, null, { headers: { authorization: `Bearer ${outsiderSession.token}` } })).status).toBe(403);
+    const own = await t.ok(null, 'GET', `${P}/mine`, null, { headers: { authorization: `Bearer ${firstSession.token}` } });
+    expect(own.requests.map((request) => request.id)).toEqual([ticket.id]);
+  });
+
   it('is closed until the owner turns it on', async () => {
     const t = makeBackend();
     const desk = await makeDesk(t);

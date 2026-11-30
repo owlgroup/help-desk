@@ -344,6 +344,7 @@ export async function createTicket(env, desk, ctx, input, actor) {
     { key: K.requesterTicket(requester.id, id), value: 1 },
     ...events.map((e) => ({ key: eventKey(K, id, e.id), value: e })),
   ];
+  if (ticket.org) records.push({ key: K.orgTicket(ticket.org, id), value: 1 });
   if (ticket.submitterPuter) records.push({ key: K.submitterTicket(ticket.submitterPuter, id), value: 1 });
   if (ticket.status === 'solved') records.push({ key: K.solved(id), value: now });
   await store.commit(K, records, { k: 't', id, v: ticket, by: actor.id || null, ev: summarizeEvents(events, actor) });
@@ -477,12 +478,14 @@ export async function updateTicket(env, desk, ctx, id, input, actor) {
   if (patch.requester && patch.requester !== before.requester) {
     records.push({ key: K.requesterTicket(patch.requester, id), value: 1 });
   }
+  if (ticket.org && ticket.org !== before.org) records.push({ key: K.orgTicket(ticket.org, id), value: 1 });
   if (ticket.status === 'solved' && before.status !== 'solved') records.push({ key: K.solved(id), value: now });
   await store.commit(K, records, { k: 't', id, v: ticket, by: actor.id || null, ev: summarizeEvents(events, actor) });
   if (newRequester) {
     await store.del(K.requesterTicket(before.requester, id)).catch(() => {});
     if (before.submitterPuter) await store.del(K.submitterTicket(before.submitterPuter, id)).catch(() => {});
   }
+  if (before.org && before.org !== ticket.org) await store.del(K.orgTicket(before.org, id)).catch(() => {});
   if (before.status === 'solved' && ticket.status !== 'solved') await store.del(K.solved(id)).catch(() => {});
   let notified = [];
   if (trig.notifications.length) {

@@ -190,7 +190,7 @@ export function renderHelpCenter(container) {
         ...status,
         panel('Availability', null,
           settingRow({ label: 'Help center', description: local ? 'Available after you turn on team access.' : 'Customers can browse published articles and send requests.', control: toggle({ checked: d.enabled, label: 'Help center on', disabled: local, onChange: (v) => { d.enabled = v; refresh(); } }) }),
-          settingRow({ label: 'Require sign-in to send requests', description: 'Only people signed in with a Puter account can submit. Articles stay public.', control: toggle({ checked: d.signInRequired, label: 'Require sign-in', onChange: (v) => { d.signInRequired = v; refresh(); } }) })),
+          settingRow({ label: 'Require customer accounts', description: 'Only customers with administrator-issued accounts can submit requests. Customers in the same organization can see and update its requests. Articles stay public.', control: toggle({ checked: d.signInRequired, label: 'Require sign-in', onChange: (v) => { d.signInRequired = v; refresh(); } }) })),
         panel('Appearance', null,
           settingRow({ id: titleId, label: 'Title', description: 'The heading customers see.', control: h(`input#${titleId}.input`, { value: d.title, maxlength: 100, oninput: (e) => { d.title = e.target.value; } }) }),
           settingRow({ id: introId, label: 'Welcome text', description: 'One or two sentences under the title.', control: h(`textarea#${introId}.textarea`, { rows: 3, maxlength: 300, oninput: (e) => { d.intro = e.target.value; } }, d.intro) }),

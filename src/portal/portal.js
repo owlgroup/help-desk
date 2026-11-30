@@ -1,15 +1,15 @@
 /**
  * The public help center of one help desk, at #/help/<server>/<desk>/...
- * Customers search and read published articles, send requests, and follow
- * up on them. No Puter account is needed; requests sent from this device are
- * remembered here, and visitors signed in to Puter also see the requests
- * linked to their account.
+ * Customers search and read published articles, then sign in to submit and
+ * follow up on requests when the desk requires a customer account.
  *
  *   /                    home: search, promoted articles, categories
  *   /search?q=           article search
  *   /sections/<id>       articles in a section
  *   /articles/<id>       one article
  *   /new                 submit a request
+ *   /login               customer sign in
+ *   /change-password     replace a temporary password
  *   /requests            my requests
  *   /requests/<id>?key=  one request: conversation, reply, solve, rate
  */
@@ -26,7 +26,7 @@ import { onRoute, go, parse } from '../ui/router.js';
 import { sanitizeHtml } from '../shared/html.js';
 import { initials, isEmail, LIMITS } from '../shared/model.js';
 import { PortalApi, PortalError, savedRequests, saveRequest, keyFor, searchArticles } from '../client/portal-api.js';
-import { sdk, isSignedIn, currentUser, signIn } from '../client/puter.js';
+import { sdk, isSignedIn, currentUser } from '../client/puter.js';
 
 export const PUBLIC_STATUS = {
   open: { label: 'Open', hint: 'We are working on it' },
@@ -131,6 +131,8 @@ export function mountPortal(root, route) {
   let articles = null;
   let articlesPromise = null;
   let cleanup = null;
+  let unroute = null;
+  let account = null;
 
   /* ----------------------------------------------------------- frame */
   const brandEl = h('a.hc-brand', { href: link() });
@@ -168,9 +170,24 @@ export function mountPortal(root, route) {
       { label: 'Help center home', icon: 'house', run: () => nav('') },
       { label: 'Submit a request', icon: 'send', run: () => nav('/new') },
       { label: 'My requests', icon: 'inbox', run: () => nav('/requests') },
+      api.hasCustomerSession()
+        ? { label: 'Sign out', icon: 'log-out', run: signOut }
+        : { label: 'Customer sign in', icon: 'log-in', run: () => nav('/login') },
       { separator: true },
       { label: 'Appearance', icon: 'monitor', run: () => setTimeout(() => openThemeMenu(menuBtn), 0) },
     ], { align: 'end', label: 'Menu' });
+  }
+
+  async function signOut() {
+    try {
+      await api.logout();
+    } catch (e) {
+      toastError(e);
+      api.clearCustomerToken();
+    } finally {
+      account = null;
+      nav('/login');
+    }
   }
 
   function paintChrome(current) {
@@ -181,6 +198,9 @@ export function mountPortal(root, route) {
     clear(navEl);
     const navLink = (href, label, key, glyph) => h('a.hc-nav-link', { href: link(href), 'aria-current': current === key ? 'page' : undefined }, icon(glyph, { size: 16 }), label);
     navEl.append(navLink('/requests', 'My requests', 'requests', 'inbox'), h('a.btn.btn-primary.hc-cta', { href: link('/new'), 'aria-current': current === 'new' ? 'page' : undefined }, 'Submit a request'));
+    if (api.hasCustomerSession()) {
+      navEl.append(h('button.hc-nav-link.hc-account-link', { type: 'button', onclick: signOut }, account?.name || 'Sign out'));
+    } else navEl.append(navLink('/login', 'Sign in', 'login', 'log-in'));
     clear(footer);
     footer.append(h('div.hc-footer-inner',
       h('span', info?.name ? `${info.name} help center` : 'Help center'),
@@ -297,14 +317,14 @@ export function mountPortal(root, route) {
 
   function errorView(e) {
     const status = e?.status;
-    const title = status === 404 ? 'We could not find that page' : status === 403 ? 'This link is not valid' : status === 429 ? 'Please slow down' : status === 0 ? 'You seem to be offline' : 'Something went wrong';
+    const title = status === 404 ? 'We could not find that page' : status === 401 ? 'Sign in to continue' : status === 403 ? 'This link is not valid' : status === 429 ? 'Please slow down' : status === 0 ? 'You seem to be offline' : 'Something went wrong';
     const text = status === 403
       ? 'The request link may be incomplete or out of date. Open the latest link from your email, or check My requests.'
       : e?.message || 'Please try again in a moment.';
     return h('div.hc-container.hc-narrow', h('div.hc-error',
       h('div.hc-error-icon', icon(status === 0 ? 'wifi-off' : status === 403 ? 'lock' : 'circle-question-mark', { size: 24 })),
       h('h1', title), h('p', text),
-      h('div.row', h('a.btn', { href: link() }, 'Help center home'), status === 403 ? h('a.btn', { href: link('/requests') }, 'My requests') : null)));
+      h('div.row', h('a.btn', { href: link() }, 'Help center home'), status === 401 ? h('a.btn.btn-primary', { href: link('/login') }, 'Customer sign in') : status === 403 ? h('a.btn', { href: link('/requests') }, 'My requests') : null)));
   }
 
   /* ----------------------------------------------------------- pages */
@@ -455,40 +475,124 @@ export function mountPortal(root, route) {
           related.length ? h('section', h('h2', 'Related articles'), h('ul.hc-article-list.compact', related.map((x) => articleItem(x)))) : null))));
   }
 
+  async function pageLogin() {
+    const out = view;
+    setTitle(out, 'Customer sign in');
+    const emailId = uid('account-email');
+    const passwordId = uid('account-password');
+    const error = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+    const email = h(`input#${emailId}.input`, { type: 'email', autocomplete: 'username', maxlength: 254, required: true });
+    const password = h(`input#${passwordId}.input`, { type: 'password', autocomplete: 'current-password', required: true });
+    const submit = h('button.btn.btn-primary.btn-lg', { type: 'submit' }, 'Sign in');
+    const formEl = h('form.hc-form', { novalidate: true, onsubmit: (e) => { e.preventDefault(); signInCustomer(); } },
+      h('div.field', h('label.field-label', { for: emailId }, 'Email'), email),
+      h('div.field', h('label.field-label', { for: passwordId }, 'Password'), password),
+      error,
+      h('div.hc-form-foot', h('span.hc-muted', 'Customer accounts are created by your help desk administrator.'), submit));
+    out.append(h('div.hc-container.hc-narrow.hc-page.hc-auth',
+      crumbs([{ label: 'Help center', href: link() }, { label: 'Sign in' }]),
+      h('h1', 'Customer sign in'),
+      h('p.hc-lead', 'Sign in to create requests and see requests from your organization.'),
+      h('div.hc-card', formEl)));
+
+    async function signInCustomer() {
+      error.textContent = '';
+      if (!email.value.trim() || !password.value) {
+        error.textContent = 'Enter your email and password.';
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = 'Signing in…';
+      try {
+        const result = await api.login(email.value.trim(), password.value);
+        account = result.customer;
+        nav(account.mustChangePassword ? '/change-password' : '/requests');
+      } catch (e) {
+        error.textContent = e.message || 'Could not sign in.';
+        password.focus();
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'Sign in';
+      }
+    }
+  }
+
+  async function pageChangePassword() {
+    const out = view;
+    setTitle(out, 'Change temporary password');
+    const currentId = uid('current-password');
+    const passwordId = uid('account-password');
+    const confirmId = uid('account-confirm');
+    const error = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+    const currentPassword = h(`input#${currentId}.input`, { type: 'password', autocomplete: 'current-password', required: true });
+    const password = h(`input#${passwordId}.input`, { type: 'password', autocomplete: 'new-password', minlength: 12, maxlength: 128, required: true });
+    const confirm = h(`input#${confirmId}.input`, { type: 'password', autocomplete: 'new-password', minlength: 12, maxlength: 128, required: true });
+    const submit = h('button.btn.btn-primary.btn-lg', { type: 'submit' }, 'Change password');
+    const formEl = h('form.hc-form', { novalidate: true, onsubmit: (e) => { e.preventDefault(); changePassword(); } },
+      h('div.field', h('label.field-label', { for: currentId }, 'Temporary password'), currentPassword),
+      h('div.field', h('label.field-label', { for: passwordId }, 'Password'), password, h('p.field-hint', 'Use 12 to 128 characters.')),
+      h('div.field', h('label.field-label', { for: confirmId }, 'Confirm password'), confirm),
+      error,
+      h('div.hc-form-foot', h('span.hc-muted', 'Choose a new password to continue.'), submit));
+    out.append(h('div.hc-container.hc-narrow.hc-page.hc-auth',
+      crumbs([{ label: 'Help center', href: link() }, { label: 'Change password' }]),
+      h('h1', 'Change your temporary password'),
+      h('p.hc-lead', 'Your administrator provided a temporary password. Replace it before continuing.'),
+      h('div.hc-card', formEl)));
+
+    async function changePassword() {
+      error.textContent = '';
+      if (!currentPassword.value) {
+        error.textContent = 'Enter your temporary password.';
+        currentPassword.focus();
+        return;
+      }
+      if (password.value.length < 12 || password.value.length > 128) {
+        error.textContent = 'Use a password between 12 and 128 characters.';
+        password.focus();
+        return;
+      }
+      if (password.value !== confirm.value) {
+        error.textContent = 'The passwords do not match.';
+        confirm.focus();
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = 'Changing password…';
+      try {
+        const result = await api.changePassword(currentPassword.value, password.value);
+        account = result.customer;
+        nav('/requests');
+      } catch (e) {
+        error.textContent = e.message || 'Could not change your password.';
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'Change password';
+      }
+    }
+  }
+
   async function pageNew() {
     const out = view;
     setTitle(out, 'Submit a request');
-    // The server refuses requests from visitors who are not signed in when
-    // the desk asks for it, so offer the sign-in instead of a form that
-    // cannot be sent.
-    if (info.portal?.signInRequired && !isSignedIn()) {
-      const btn = h('button.btn.btn-primary.btn-lg', { type: 'button', disabled: !sdk()?.auth }, 'Sign in with Puter');
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        try {
-          await signIn();
-          if (isSignedIn()) render(parse());
-        } catch {
-          /* closed the sign-in window */
-        }
-        btn.disabled = false;
-      });
+    if (info.portal?.signInRequired && !api.hasCustomerSession()) {
       out.append(h('div.hc-container.hc-narrow.hc-page',
         crumbs([{ label: 'Help center', href: link() }, { label: 'Submit a request' }]),
         h('h1', 'Submit a request'),
         h('div.hc-card.hc-signin',
-          h('p.hc-lead', 'Sign in with your free Puter account to send a request. Your requests and our replies will then be with you on any device.'),
-          btn)));
+          h('p.hc-lead', "Sign in with the customer account provided by the help desk to submit requests and follow your organization's requests."),
+          h('a.btn.btn-primary.btn-lg', { href: link('/login') }, 'Customer sign in'))));
       return;
     }
     const me = readJson(ME_KEY, {});
     let user = null;
-    if (isSignedIn()) user = await currentUser().catch(() => null);
+    if (!account && isSignedIn()) user = await currentUser().catch(() => null);
+    const customer = account;
     const ids = { name: uid('n'), email: uid('e'), subject: uid('s'), desc: uid('d') };
     const errs = {};
     const errEl = (k) => (errs[k] = h('p.field-error', { id: `${ids[k] || k}-err`, role: 'alert' }));
-    const name = h(`input#${ids.name}.input`, { autocomplete: 'name', maxlength: 120, value: me.name || '' });
-    const email = h(`input#${ids.email}.input`, { type: 'email', autocomplete: 'email', maxlength: 254, required: true, value: me.email || user?.email || '', 'aria-describedby': `${ids.email}-err` });
+    const name = h(`input#${ids.name}.input`, { autocomplete: 'name', maxlength: 120, value: customer?.name || me.name || '', readonly: !!customer });
+    const email = h(`input#${ids.email}.input`, { type: 'email', autocomplete: 'email', maxlength: 254, required: true, value: customer?.email || me.email || user?.email || '', readonly: !!customer, 'aria-describedby': `${ids.email}-err` });
     const subject = h(`input#${ids.subject}.input`, { maxlength: LIMITS.subject, required: true, 'aria-describedby': `${ids.subject}-err` });
     const desc = h(`textarea#${ids.desc}.textarea`, { rows: 7, required: true, maxlength: 20000, 'aria-describedby': `${ids.desc}-hint ${ids.desc}-err` });
     const suggest = h('section.hc-suggest', { hidden: true, 'aria-live': 'polite', 'aria-label': 'Suggested articles' });
@@ -567,7 +671,7 @@ export function mountPortal(root, route) {
 
     async function send() {
       const em = email.value.trim().toLowerCase();
-      setErr('email', email, isEmail(em) ? '' : 'Enter a valid email address so we can reply');
+      setErr('email', email, customer || isEmail(em) ? '' : 'Enter a valid email address so we can reply');
       setErr('subject', subject, subject.value.trim() ? '' : 'Add a short subject');
       setErr('desc', desc, desc.value.trim() ? '' : 'Describe your request');
       let firstBad = [email, subject, desc].find((x) => x.getAttribute('aria-invalid') === 'true');
@@ -591,15 +695,15 @@ export function mountPortal(root, route) {
       submitBtn.textContent = 'Sending';
       try {
         const res = await api.submit({ name: name.value.trim(), email: em, subject: subject.value.trim(), description: desc.value, fields });
-        writeJson(ME_KEY, { name: name.value.trim(), email: em });
+        if (!customer) writeJson(ME_KEY, { name: name.value.trim(), email: em });
         if (res.id && res.key) saveRequest(server, desk, { id: res.id, key: res.key, subject: subject.value.trim() });
         clear(wrap);
         wrap.append(h('div.hc-card.hc-success', { role: 'status' },
           h('div.hc-success-icon', icon('circle-check', { size: 28 })),
           h('h1', 'Your request was received'),
-          res.id ? h('p', `Request #${res.id}. We will reply to ${em}. You can also follow it here at any time.`) : h('p', 'Thank you. Our team will get back to you by email.'),
+          res.id ? h('p', `Request #${res.id}. We will reply to ${customer?.email || em}. You can track it in My requests.`) : h('p', 'Thank you. Our team will get back to you by email.'),
           h('div.row.hc-success-actions',
-            res.id ? h('a.btn.btn-primary', { href: link(`/requests/${res.id}?key=${res.key}`) }, 'View your request') : null,
+            res.id ? h('a.btn.btn-primary', { href: link(`/requests/${res.id}${res.key ? `?key=${res.key}` : ''}`) }, 'View your request') : null,
             h('a.btn', { href: link() }, 'Back to the help center'))));
         focusHeading();
       } catch (e) {
@@ -614,29 +718,53 @@ export function mountPortal(root, route) {
   async function pageRequests() {
     const out = view;
     setTitle(out, 'My requests');
+    if (info.portal?.signInRequired && !api.hasCustomerSession()) {
+      out.append(h('div.hc-container.hc-narrow.hc-page',
+        crumbs([{ label: 'Help center', href: link() }, { label: 'My requests' }]),
+        h('h1', 'My requests'),
+        h('div.hc-card.hc-signin',
+          h('p.hc-lead', 'Sign in with the customer account provided by the help desk to see requests for your organization.'),
+          h('a.btn.btn-primary', { href: link('/login') }, 'Customer sign in'))));
+      return;
+    }
     const listEl = h('div.hc-req-list', loading());
     out.append(h('div.hc-container.hc-narrow.hc-page',
       crumbs([{ label: 'Help center', href: link() }, { label: 'My requests' }]),
       h('div.hc-page-head', h('h1', 'My requests'), h('a.btn.btn-primary', { href: link('/new') }, icon('plus', { size: 15 }), 'New request')),
       listEl));
-    const local = savedRequests(server, desk);
+    const local = api.hasCustomerSession() ? [] : savedRequests(server, desk);
     const rows = new Map();
     for (const r of local) rows.set(r.id, { id: r.id, key: r.key, subject: r.subject, createdAt: r.at, status: null, updatedAt: null, local: true });
     let signedInNote = null;
-    if (isSignedIn()) {
+    let customerFailure = null;
+    if (api.hasCustomerSession() || isSignedIn()) {
       try {
         const res = await api.mine();
         for (const r of res.requests || []) rows.set(r.id, { ...rows.get(r.id), ...r });
-      } catch {
-        /* show what this device knows */
+      } catch (e) {
+        if (api.hasCustomerSession() && e.status === 401) {
+          api.clearCustomerToken();
+          account = null;
+          customerFailure = true;
+        } else {
+          clear(listEl);
+          listEl.append(errorView(e));
+          return;
+        }
       }
     } else {
       signedInNote = h('p.hc-note', icon('info', { size: 14 }), 'Requests you sent from this device are listed here. Open the link in your emails to see a request from another device.');
     }
     clear(listEl);
+    if (customerFailure) {
+      listEl.append(h('div.hc-card.hc-signin',
+        h('p.hc-lead', 'Your sign-in has expired. Sign in again to see requests for your organization.'),
+        h('a.btn.btn-primary', { href: link('/login') }, 'Customer sign in')));
+      return;
+    }
     const list = [...rows.values()].sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
     if (!list.length) {
-      listEl.append(h('div.hc-empty', icon('inbox', { size: 22 }), h('h2', 'No requests yet'), h('p', 'When you send a request from this device it will show up here.'), h('a.btn.btn-primary', { href: link('/new') }, 'Submit a request')));
+      listEl.append(h('div.hc-empty', icon('inbox', { size: 22 }), h('h2', 'No requests yet'), h('p', api.hasCustomerSession() ? 'Requests from you and your organization will show up here.' : 'When you send a request from this device it will show up here.'), h('a.btn.btn-primary', { href: link('/new') }, 'Submit a request')));
       return;
     }
     const ul = h('ul.hc-requests');
@@ -883,7 +1011,19 @@ export function mountPortal(root, route) {
       cleanup = null;
     }
     const [page, arg] = r.path.slice(3);
-    const current = page === 'new' ? 'new' : page === 'requests' ? 'requests' : null;
+    if (page === 'change-password' && !api.hasCustomerSession()) {
+      nav('/login', { replace: true });
+      return;
+    }
+    if (account?.mustChangePassword && page !== 'change-password') {
+      nav('/change-password', { replace: true });
+      return;
+    }
+    if (account && !account.mustChangePassword && page === 'change-password') {
+      nav('/requests', { replace: true });
+      return;
+    }
+    const current = page === 'new' ? 'new' : page === 'requests' ? 'requests' : page === 'login' ? 'login' : null;
     paintChrome(current);
     clear(main);
     main.dataset.page = page || 'home';
@@ -909,6 +1049,8 @@ export function mountPortal(root, route) {
       else if (page === 'sections' && arg) result = await pageSection(arg);
       else if (page === 'articles' && Number(arg) > 0) result = await pageArticle(Number(arg));
       else if (page === 'new') result = await pageNew();
+      else if (page === 'login') result = await pageLogin();
+      else if (page === 'change-password') result = await pageChangePassword();
       else if (page === 'requests' && Number(arg) > 0) result = await pageRequest(Number(arg), r.query.key || null);
       else if (page === 'requests') result = await pageRequests();
       else view.append(errorView({ status: 404 }));
@@ -941,15 +1083,32 @@ export function mountPortal(root, route) {
       setTitle(null, 'Help center');
       return;
     }
+    if (api.hasCustomerSession()) {
+      try {
+        account = (await api.account()).customer;
+      } catch (e) {
+        if (e.status === 401) api.clearCustomerToken();
+      }
+    }
     applyBrand();
-    onRoute(render);
+    unroute = onRoute(render);
     render(parse());
   }
 
   // When the SDK arrives after the first paint (slow networks), signed-in
   // state can change what "My requests" shows; the next visit picks it up.
   boot();
-  return { api, navigate: nav, sdk };
+  return {
+    api,
+    navigate: nav,
+    sdk,
+    destroy() {
+      cleanup?.();
+      cleanup = null;
+      unroute?.();
+      unroute = null;
+    },
+  };
 }
 
 export { PortalError, go, onColor as readableOn };

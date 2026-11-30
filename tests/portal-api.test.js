@@ -92,6 +92,46 @@ describe('PortalApi', () => {
     expect(err.status).toBe(0);
     expect(err.code).toBe('offline');
   });
+
+  it('sends the customer session with portal requests', async () => {
+    const calls = [];
+    const storage = memoryStorage();
+    const api = new PortalApi('hd-abc', 'desk1234', {
+      storage,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        return new Response(JSON.stringify({ customer: { id: 2 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    });
+    api.setCustomerToken('c'.repeat(48));
+    await api.account();
+    expect(calls[0].init.headers.Authorization).toBe(`Bearer ${'c'.repeat(48)}`);
+    expect(storage.getItem('help-desk:portal:hd-abc/desk1234:customer-session')).toBe('c'.repeat(48));
+    api.clearCustomerToken();
+    expect(storage.getItem('help-desk:portal:hd-abc/desk1234:customer-session')).toBe(null);
+  });
+
+  it('changes the password and stores the rotated customer session', async () => {
+    const calls = [];
+    const storage = memoryStorage();
+    const api = new PortalApi('hd-abc', 'desk1234', {
+      storage,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        return new Response(JSON.stringify({ token: 'n'.repeat(48), customer: { id: 2, mustChangePassword: false } }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    api.setCustomerToken('o'.repeat(48));
+    const result = await api.changePassword('temporary-password', 'a-new-secure-password');
+    expect(calls[0].url).toBe('https://hd-abc.puter.work/p/desk1234/auth/change-password');
+    expect(JSON.parse(calls[0].init.body)).toEqual({ currentPassword: 'temporary-password', password: 'a-new-secure-password' });
+    expect(calls[0].init.headers.Authorization).toBe(`Bearer ${'o'.repeat(48)}`);
+    expect(result.customer.mustChangePassword).toBe(false);
+    expect(api.customerToken()).toBe('n'.repeat(48));
+    expect(storage.getItem('help-desk:portal:hd-abc/desk1234:customer-session')).toBe('n'.repeat(48));
+  });
 });
 
 describe('help center helpers', () => {

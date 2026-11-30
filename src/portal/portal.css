@@ -56,6 +56,8 @@
 .hc-nav-link[aria-current='page'] { background: var(--accent-soft); color: var(--accent-text); }
 .hc-nav-link .icon { color: var(--text-muted); }
 .hc-nav-link[aria-current='page'] .icon { color: inherit; }
+.hc-nav-link.hc-account-link { border: 0; background: transparent; font: inherit; cursor: pointer; }
+.hc-nav-link.hc-account-link:hover { background: var(--bg-hover); }
 .hc-cta { height: 36px; }
 .hc-menu-btn { display: none; }
 .hc-main { flex: 1 0 auto; outline: none; }
@@ -163,6 +165,7 @@
 .hc-signin { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; }
 .hc-signin .hc-lead { margin: 0; }
 .hc-form { display: flex; flex-direction: column; gap: 18px; }
+.hc-auth .hc-form { max-width: 560px; }
 .hc-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .hc-form .input, .hc-form .textarea { min-height: 40px; font-size: 15px; }
 .hc-form select.input { appearance: auto; }

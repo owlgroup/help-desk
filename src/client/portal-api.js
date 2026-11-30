@@ -30,29 +30,68 @@ export function serverOrigin(server) {
   return `https://${server}.puter.work`;
 }
 
+function customerSessionKey(server, desk) {
+  return `help-desk:portal:${server}/${desk}:customer-session`;
+}
+
 export class PortalApi {
-  constructor(server, desk, { fetchImpl = null } = {}) {
+  constructor(server, desk, { fetchImpl = null, storage = globalThis.localStorage } = {}) {
     this.server = server;
     this.desk = desk;
     this.origin = serverOrigin(server);
     this.base = `/p/${encodeURIComponent(desk)}`;
     this.fetchImpl = fetchImpl;
+    this.storage = storage;
+    this.memoryToken = null;
   }
 
   signedIn() {
     return isSignedIn();
   }
 
+  customerToken() {
+    if (this.memoryToken) return this.memoryToken;
+    try {
+      return this.storage?.getItem(customerSessionKey(this.server, this.desk)) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  hasCustomerSession() {
+    return !!this.customerToken();
+  }
+
+  setCustomerToken(token) {
+    this.memoryToken = token;
+    try {
+      this.storage?.setItem(customerSessionKey(this.server, this.desk), token);
+    } catch {
+      // The in-memory token keeps this page usable if browser storage is blocked.
+    }
+  }
+
+  clearCustomerToken() {
+    this.memoryToken = null;
+    try {
+      this.storage?.removeItem(customerSessionKey(this.server, this.desk));
+    } catch {
+      // Clearing the in-memory token still signs this page out.
+    }
+  }
+
   async call(method, path, { body = null, session = false, raw = false } = {}) {
     const url = `${this.origin}${this.base}${path}`;
     const init = { method, headers: {} };
+    const token = this.customerToken();
+    if (token) init.headers.Authorization = `Bearer ${token}`;
     if (body !== null) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
     let res;
     try {
-      if (session && this.signedIn() && sdk()?.workers?.exec) res = await sdk().workers.exec(url, init);
+      if (!token && session && this.signedIn() && sdk()?.workers?.exec) res = await sdk().workers.exec(url, init);
       else res = await (this.fetchImpl || fetch)(url, init);
     } catch {
       throw new PortalError(0, null);
@@ -69,6 +108,24 @@ export class PortalApi {
   article(id) { return this.call('GET', `/articles/${id}`); }
   vote(id, up) { return this.call('POST', `/articles/${id}/vote`, { body: { up: !!up } }); }
   submit(fields) { return this.call('POST', '/requests', { body: fields, session: true }); }
+  async login(email, password) {
+    const result = await this.call('POST', '/auth/login', { body: { email, password } });
+    this.setCustomerToken(result.token);
+    return result;
+  }
+  async changePassword(currentPassword, password) {
+    const result = await this.call('POST', '/auth/change-password', { body: { currentPassword, password } });
+    this.setCustomerToken(result.token);
+    return result;
+  }
+  account() { return this.call('GET', '/auth/account', { session: true }); }
+  async logout() {
+    try {
+      await this.call('POST', '/auth/logout', { body: {}, session: true });
+    } finally {
+      this.clearCustomerToken();
+    }
+  }
   request(id, key) { return this.call('GET', `/requests/${id}${key ? `?key=${encodeURIComponent(key)}` : ''}`, { session: true }); }
   reply(id, key, text) { return this.call('POST', `/requests/${id}/comments`, { body: { key, body: text }, session: true }); }
   solve(id, key) { return this.call('POST', `/requests/${id}/solve`, { body: { key }, session: true }); }

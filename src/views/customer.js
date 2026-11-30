@@ -5,7 +5,7 @@
 import { h, clear, uid, preserveFocus } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { openMenu } from '../ui/popover.js';
-import { confirmDialog } from '../ui/dialog.js';
+import { confirmDialog, openDialog } from '../ui/dialog.js';
 import { avatar, statusBadge, priorityLabel, selectField, tagsInput, field, emptyState, spinner } from '../ui/components.js';
 import { toast, toastError } from '../ui/toast.js';
 import { relTime, fullDate, shortDate, plural, localTimeIn, timeZones } from '../ui/format.js';
@@ -108,6 +108,7 @@ export function mount(main, { id }) {
     const org = u.org ? app.replica.orgs.get(u.org) : null;
     const moreBtn = h('button.btn.icon-only', { type: 'button', 'aria-label': 'More actions', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => openMenu(moreBtn, [
       { label: u.suspended ? 'Unsuspend' : 'Suspend', icon: u.suspended ? 'circle-check' : 'ban', desc: u.suspended ? 'Accept their requests again' : 'Quietly file their new requests as spam', run: () => setSuspended(!u.suspended) },
+      app.isAdmin && u.email ? { label: 'Issue temporary password', icon: 'key-round', desc: 'Create a password the customer must change on first sign-in', run: issueTemporaryPassword } : null,
       u.email ? { label: 'Copy email address', icon: 'copy', run: () => { navigator.clipboard?.writeText(u.email); toast('Email address copied.'); } } : null,
       app.isAdmin ? { separator: true } : null,
       app.isAdmin ? { label: 'Delete customer', icon: 'trash', danger: true, run: remove } : null,
@@ -165,6 +166,38 @@ export function mount(main, { id }) {
       await save({ suspended: on });
       toast(on ? 'Customer suspended. Their new requests go to Suspended tickets.' : 'Customer unsuspended.', { kind: 'success' });
       paint();
+    } catch (e) {
+      toastError(e);
+    }
+  }
+
+  async function issueTemporaryPassword() {
+    try {
+      const { temporaryPassword } = await app.api.post(`/users/${id}/temporary-password`, {});
+      const password = h('input.input', { value: temporaryPassword, readonly: true, autocomplete: 'off', onclick: (e) => e.currentTarget.select() });
+      const copy = h('button.btn', {
+        type: 'button',
+        onclick: async () => {
+          if (!navigator.clipboard?.writeText) {
+            toast('Clipboard is unavailable. Select and copy the password above.');
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(temporaryPassword);
+            toast('Temporary password copied.');
+          } catch {
+            toast('Could not access the clipboard. Select and copy the password above.');
+          }
+        },
+      }, icon('copy', { size: 14 }), 'Copy password');
+      openDialog({
+        title: 'Temporary password created',
+        description: 'Share this password with the customer securely. It will not be shown again, and they must change it when they sign in.',
+        size: 'sm',
+        body: h('div.stack', h('label.field-label', 'Temporary password'), password, copy),
+        actions: [{ label: 'Done', primary: true }],
+        initialFocus: 'input',
+      });
     } catch (e) {
       toastError(e);
     }

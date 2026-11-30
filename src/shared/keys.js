@@ -16,6 +16,10 @@
  *   uu:<uuid>             customer id by Puter account
  *   rt:<user>:<ticket>    tickets by requester
  *   ps:<uuid>:<ticket>    tickets a signed-in Puter account sent from the help center
+ *   cau:<user>            customer password verifier and session version
+ *   cs:<hash>              customer session
+ *   ot:<org>:<ticket>     tickets indexed by organization
+ *   oti:<org>             organization ticket index migration marker
  *   o:<id>                organization
  *   od:<domain>           organization id by email domain
  *   k:<id>                knowledge base article (summary, listed)
@@ -70,6 +74,11 @@ export function deskKeys(desk) {
     presence: (ticket, uuid) => `${p}pr:${pad(ticket)}:${uuid}`,
     presencePrefix: (ticket) => `${p}pr:${pad(ticket)}:`,
     invite: (code) => `${p}inv:${code}`,
+    customerAuth: (user) => `${p}cau:${pad(user)}`,
+    customerSession: (hash) => `${p}cs:${hash}`,
+    orgTicket: (org, ticket) => `${p}ot:${pad(org)}:${pad(ticket)}`,
+    orgTicketPrefix: (org) => `${p}ot:${pad(org)}:`,
+    orgTicketIndexReady: (org) => `${p}oti:${pad(org)}`,
     rate: (scope, who) => `${p}rl:${scope}:${who}`,
   };
 }

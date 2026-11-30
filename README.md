@@ -10,7 +10,7 @@ An open-source help desk for answering customer requests as a team: a shared tic
 - **Workspace**: ticket tabs, Home with your work, Views with live counts, sorting, grouping, bulk edits and Play mode, global search with `field:value` filters, and in-app notifications for assignments, customer replies and mentions.
 - **Collaboration**: invite agents with a link, administrator and agent roles, groups, presence ("is viewing", "is typing") on tickets, and live updates from the change feed.
 - **Customers and organizations**: profiles, notes, time zones, CSV import and export, and organizations matched by email domain.
-- **Help center**: a public, branded site with knowledge base articles, search, article feedback, a request form, "My requests", replies, solving and satisfaction ratings.
+- **Help center**: a public, branded site with knowledge base articles, search, article feedback, a request form, "My requests", replies, solving and satisfaction ratings. Admins issue customers a temporary password to sign in; customers must change it on first use. Members of the same organization can view and update its requests.
 - **Automation**: macros, triggers (with email notifications to requesters), views, ticket fields, service level targets, and auto-close of solved tickets.
 - **Reports**: created and solved trends, backlog, first reply and resolution times, satisfaction, SLA achievement, busiest hours, agents and tags.
 - **Writing assistant**: optional AI summaries and reply drafting through Puter AI, run on the agent's own account and only on request.
@@ -32,17 +32,19 @@ An open-source help desk for answering customer requests as a team: a shared tic
 ```
 
 - **One backend, three hosts.** The route handlers in `src/server` run in the Puter worker each owner deploys, in the owner's own browser before any worker exists (a new help desk works right away, for one person), and in the tests. Turning on team access in Admin deploys the worker into the owner's account with `puter.workers.create()`. The worker bundle ships with the app (`public/worker/help-desk-worker.js`, built by `npm run build:worker`) and is updated automatically when the app has a newer build.
-- **Key-value layout.** Everything for a desk lives under `hd:<desk>:` in the owner's store (see `src/shared/keys.js`). There are no secondary indexes, so each read path has its own key shape:
+- **Key-value layout.** Everything for a desk lives under `hd:<desk>:` in the owner's store (see `src/shared/keys.js`), with small explicit indexes for frequent lookups:
   - `t:<id>` holds a ticket.
   - `e:<id>:<time>` holds the ticket's events, read with one prefix listing.
-  - `rt:<user>:<ticket>` indexes tickets by requester for "My requests".
+  - `rt:<user>:<ticket>` indexes tickets by requester.
+  - `ot:<org>:<ticket>` indexes tickets by organization; existing tickets are indexed on the first organization request listing.
   - `ue:<email>` and `od:<domain>` answer lookups by email and by domain.
   - Settings documents are small single entries.
   - Field updates use path updates, so two agents changing different fields at once both keep their change.
   - Files never go in the key-value store. Attachments are written to Puter files and served through the worker.
 - **Change feed and local replica.** Every write takes a revision number with `kv.incr` and writes a `ch:<rev>` entry, which expires after 14 days, in the same batch as the records. The app keeps an IndexedDB replica of tickets, customers, organizations and article summaries. It polls `GET /sync?since=<rev>`, which costs one small read when nothing changed and is one batched `get` of exactly the new entries when something did. Views, counts, search and reports are therefore computed locally and are instant, even with large desks. Ticket tables are virtualized.
 - **Email.** Trigger notifications are sent by the worker with `puter.email.sendTransactional()`, which requires the owner's Puter account to be on a paid plan. Every email links to the request in the help center, where the customer can reply.
-- **Help center.** Anonymous visitors use plain `fetch()`, with rate limits per network. Signed-in Puter users go through `puter.workers.exec()` so their requests follow them. Requesters reach their requests through an unguessable link key.
+- **Customer accounts.** An administrator issues a temporary password from a customer's profile and shares it with them securely. The customer must change it on first sign-in. Passwords are stored as PBKDF2-SHA-256 verifiers, and customer sessions expire after 30 days. Issuing a new temporary password or changing a customer's email invalidates existing sessions.
+- **Help center.** Anonymous visitors use plain `fetch()`, with rate limits per network. If **Require customer accounts** is enabled in Admin > Settings, only customers with administrator-issued accounts can submit requests. Customers in the same organization can see and update that organization's requests. Existing unregistered requests continue to use their unguessable link keys.
 
 The UI is plain JavaScript and CSS with no framework, using [Lucide](https://lucide.dev) icons (ISC).
 

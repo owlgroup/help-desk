@@ -92,7 +92,7 @@ function register(method, pattern) {
     const b = getBackend();
     const url = new URL(request.url);
     const headers = {};
-    for (const name of ['content-type', 'x-file-name', 'x-real-ip']) {
+    for (const name of ['content-type', 'x-file-name', 'x-real-ip', 'authorization']) {
       const v = request.headers.get(name);
       if (v) headers[name] = v;
     }
