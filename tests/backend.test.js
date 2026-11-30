@@ -259,6 +259,23 @@ describe('help center', () => {
     }
   });
 
+  it('reports the credential-storage stage if saving a temporary password fails', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t);
+    const D = `/api/d/${desk}`;
+    const { user } = await t.ok(OWNER, 'POST', `${D}/users`, { name: 'Pat One', email: 'pat@home.net' });
+    const set = t.kv.set.bind(t.kv);
+    t.kv.set = async (key, value, expireAt) => {
+      if (typeof key === 'string' && key.includes(':cau:')) throw new Error('simulated storage failure');
+      return set(key, value, expireAt);
+    };
+
+    const res = await t.call(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+
+    expect(res.status).toBe(500);
+    expect(res.body.message).toBe('Temporary password creation failed while saving customer credentials.');
+  });
+
   it('issues temporary passwords, requires a change, and revokes the old session', async () => {
     const t = makeBackend();
     const desk = await makeDesk(t, { portal: true });

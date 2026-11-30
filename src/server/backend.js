@@ -717,18 +717,41 @@ export function createBackend(options) {
     if (!user.email) throw new ValidationError('Add an email address before issuing a password', 'email');
     if (user.suspended) fail(409, 'customer_suspended', 'Unsuspend this customer before issuing a password');
 
-    const temporaryPassword = secret(24);
-    const salt = secret(32);
+    let temporaryPassword;
+    let salt;
+    let version;
+    try {
+      temporaryPassword = secret(24);
+      salt = secret(32);
+      version = secret(24);
+    } catch (e) {
+      options.log?.({ event: 'temporary_password_failed', stage: 'generate_secret', error: e });
+      fail(500, 'server_error', 'Temporary password creation failed while generating credentials.');
+    }
+
+    let hashedPassword;
+    try {
+      hashedPassword = await passwordHash(temporaryPassword, salt);
+    } catch (e) {
+      options.log?.({ event: 'temporary_password_failed', stage: 'hash_password', error: e });
+      fail(500, 'server_error', 'Temporary password creation failed while hashing the password.');
+    }
+
     const auth = {
       enabled: true,
       salt,
-      passwordHash: await passwordHash(temporaryPassword, salt),
-      version: secret(24),
+      passwordHash: hashedPassword,
+      version,
       iterations: CUSTOMER_PASSWORD_ITERATIONS,
       mustChangePassword: true,
       updatedAt: store.now(),
     };
-    await store.set(c.K.customerAuth(id), auth);
+    try {
+      await store.set(c.K.customerAuth(id), auth);
+    } catch (e) {
+      options.log?.({ event: 'temporary_password_failed', stage: 'save_auth', error: e });
+      fail(500, 'server_error', 'Temporary password creation failed while saving customer credentials.');
+    }
     return { temporaryPassword };
   });
 
