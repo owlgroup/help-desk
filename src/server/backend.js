@@ -716,7 +716,6 @@ export function createBackend(options) {
     if (!user) fail(404, 'not_found', 'That customer no longer exists');
     if (!user.email) throw new ValidationError('Add an email address before issuing a password', 'email');
     if (user.suspended) fail(409, 'customer_suspended', 'Unsuspend this customer before issuing a password');
-    await rateLimit(c.K, 'customer-temp-password', `${c.who.uuid}:${id}`, 5, 3600);
 
     const temporaryPassword = secret(24);
     const salt = secret(32);

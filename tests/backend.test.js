@@ -248,6 +248,17 @@ describe('customers and organizations', () => {
 });
 
 describe('help center', () => {
+  it('allows issuing temporary passwords repeatedly', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t);
+    const D = `/api/d/${desk}`;
+    const { user } = await t.ok(OWNER, 'POST', `${D}/users`, { name: 'Pat One', email: 'pat@home.net' });
+
+    for (let i = 0; i < 6; i++) {
+      await t.ok(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+    }
+  });
+
   it('issues temporary passwords, requires a change, and revokes the old session', async () => {
     const t = makeBackend();
     const desk = await makeDesk(t, { portal: true });
