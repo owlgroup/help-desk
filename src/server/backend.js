@@ -734,7 +734,8 @@ export function createBackend(options) {
       hashedPassword = await passwordHash(temporaryPassword, salt);
     } catch (e) {
       options.log?.({ event: 'temporary_password_failed', stage: 'hash_password', error: e });
-      fail(500, 'server_error', 'Temporary password creation failed while hashing the password.');
+      const errorType = typeof e?.name === 'string' ? e.name : 'Error';
+      fail(500, 'server_error', `Temporary password creation failed while hashing the password (${errorType}).`);
     }
 
     const auth = {

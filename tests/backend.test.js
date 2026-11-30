@@ -276,6 +276,24 @@ describe('help center', () => {
     expect(res.body.message).toBe('Temporary password creation failed while saving customer credentials.');
   });
 
+  it('reports the Web Crypto error type if password hashing fails', async () => {
+    const { vi } = await import('vitest');
+    const t = makeBackend();
+    const desk = await makeDesk(t);
+    const D = `/api/d/${desk}`;
+    const { user } = await t.ok(OWNER, 'POST', `${D}/users`, { name: 'Pat One', email: 'pat@home.net' });
+    const deriveBits = vi.spyOn(crypto.subtle, 'deriveBits').mockRejectedValue(new DOMException('unsupported', 'NotSupportedError'));
+
+    try {
+      const res = await t.call(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+
+      expect(res.status).toBe(500);
+      expect(res.body.message).toBe('Temporary password creation failed while hashing the password (NotSupportedError).');
+    } finally {
+      deriveBits.mockRestore();
+    }
+  });
+
   it('issues temporary passwords, requires a change, and revokes the old session', async () => {
     const t = makeBackend();
     const desk = await makeDesk(t, { portal: true });
