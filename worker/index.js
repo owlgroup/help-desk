@@ -99,8 +99,11 @@ function register(method, pattern) {
     let body = null;
     let raw = null;
     if (method === 'POST' && /\/files$/.test(url.pathname)) {
-      // Uploads are for signed-in agents only; do not read the bytes otherwise.
-      if (!user || !user.puter) return json(401, { error: 'unauthorized', message: 'Sign in with Puter to continue' });
+      // Only internal agent uploads require a Puter session. Portal uploads
+      // are authorized by the customer's portal session in the backend.
+      if (/^\/api\/d\/[^/]+\/files$/.test(url.pathname) && (!user || !user.puter)) {
+        return json(401, { error: 'unauthorized', message: 'Sign in with Puter to continue' });
+      }
       const bytes = await readBody(request, FILE_LIMIT);
       if (!bytes) return json(413, { error: 'too_large', message: 'Files can be up to 20 MB' });
       raw = new Blob([bytes], { type: request.headers.get('content-type') || 'application/octet-stream' });
